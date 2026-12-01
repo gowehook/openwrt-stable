@@ -1,0 +1,87 @@
+name: Prepare runner
+description: >-
+  Free disk space, install build dependencies and mount a large /builder volume.
+  The scripts are taken verbatim from the OPHUB workflows (kept in sync by tools/sync_ophub.py).
+
+inputs:
+  kind:
+    description: "openwrt = x86_64 job (OpenWrt compile / image packaging); kernel = arm64 kernel job"
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - name: Initialize the build environment (openwrt)
+      if: ${{ inputs.kind == 'openwrt' }}
+      shell: bash
+      env:
+        DEBIAN_FRONTEND: noninteractive
+        TZ: Etc/UTC
+      run: |
+        docker rmi -f $(docker images -q) 2>/dev/null || true
+        [[ -n "${AGENT_TOOLSDIRECTORY}" ]] && sudo rm -rf "${AGENT_TOOLSDIRECTORY}"
+        sudo rm -rf /usr/share/dotnet /usr/local/lib/android 2>/dev/null
+        sudo swapoff -a
+        sudo rm -f /swapfile /mnt/swapfile
+        sudo apt-get -y update
+        sudo apt-get -y purge azure-cli ghc* zulu* llvm* firefox google* dotnet* powershell openjdk* mongodb* moby* || true
+        sudo apt-get -y install $(curl -fsSL https://ophub.org/ubuntu2404-make-openwrt-depends)
+        sudo systemctl daemon-reload
+        #sudo apt-get -y full-upgrade
+        sudo apt-get -y autoremove --purge
+        sudo apt-get clean
+        sudo sed -i '/NVM_DIR/d;/skel/d' /root/{.bashrc,.profile}
+        sudo rm -rf ~/{.cargo,.dotnet,.rustup}
+        sudo timedatectl set-timezone "${TZ:-Etc/UTC}"
+        sudo ntpdate ntp.ubuntu.com 0.pool.ntp.org || true
+        sudo timedatectl set-ntp true
+        date -u
+        timedatectl status || true
+        echo "status=success" >> ${GITHUB_OUTPUT}
+
+    - name: Initialize the build environment (kernel)
+      if: ${{ inputs.kind == 'kernel' }}
+      shell: bash
+      env:
+        DEBIAN_FRONTEND: noninteractive
+        TZ: Etc/UTC
+      run: |
+        docker rmi -f $(docker images -q) 2>/dev/null || true
+        [[ -n "${AGENT_TOOLSDIRECTORY}" ]] && sudo rm -rf "${AGENT_TOOLSDIRECTORY}"
+        sudo rm -rf /usr/share/dotnet /usr/local/lib/android 2>/dev/null
+        sudo swapoff -a
+        sudo rm -f /swapfile /mnt/swapfile
+        sudo apt-get -y update
+        sudo apt-get -y purge azure-cli ghc* zulu* llvm* firefox google* dotnet* powershell openjdk* mongodb* moby* || true
+        sudo apt-get -y install $(curl -fsSL https://ophub.org/ubuntu2604-build-armbian-depends)
+        sudo systemctl daemon-reload
+        #sudo apt-get -y full-upgrade
+        sudo apt-get -y autoremove --purge
+        sudo apt-get clean
+        sudo sed -i '/NVM_DIR/d;/skel/d' /root/{.bashrc,.profile}
+        sudo rm -rf ~/{.cargo,.dotnet,.rustup}
+        sudo timedatectl set-timezone "${TZ:-Etc/UTC}"
+        sudo ntpdate ntp.ubuntu.com 0.pool.ntp.org || true
+        sudo timedatectl set-ntp true
+        date -u
+        timedatectl status || true
+        echo "status=success" >> ${GITHUB_OUTPUT}
+
+    - name: Create virtual disk for extended storage
+      shell: bash
+      run: |
+        # Get available space in exact GB
+        root_avail=$(df --block-size=1G / | tail -1 | awk '{print $4}')
+        root_size=$(( root_avail - 4 ))
+        [[ "${root_size}" -gt 0 ]] || { echo "Error: Insufficient space on /: ${root_avail}G available"; exit 1; }
+
+        sudo truncate -s "${root_size}"G /root.img
+        build_dev=$(sudo losetup --find --show /root.img)
+        echo "Using /: ${root_size}G"
+
+        sudo mkfs.xfs -f -i sparse=0 -b size=4096 "${build_dev}"
+        sudo mkdir -p /builder
+        sudo mount "${build_dev}" /builder
+        sudo chown -R runner:runner /builder
+        df -Th
+        echo "status=success" >> ${GITHUB_OUTPUT}

@@ -1,0 +1,149 @@
+name: Build OPHUB kernel (customised)
+description: >-
+  Compile an OPHUB kernel with the official OPHUB action, then apply customisations:
+  kernel config fragment, custom patches, external (out-of-tree) modules, module removal
+  and a custom signature. Expects /builder to be mounted (see prepare-runner, kind=kernel).
+
+inputs:
+  kernel_version:
+    description: "Kernel series, e.g. 6.12.y"
+    required: true
+  kernel_source:
+    description: "Kernel source owner (unifreq / ophub) or owner/repo@branch"
+    default: "ophub"
+  kernel_auto:
+    description: "Auto use the latest kernel"
+    default: "true"
+  delete_source:
+    description: "Delete source after compilation"
+    default: "true"
+  kernel_package:
+    description: "Compile package list (all / dtbs)"
+    default: "all"
+  kernel_toolchain:
+    description: "Compilation toolchain (gcc / clang / gcc-X.Y)"
+    default: "gcc"
+  ccache_clear:
+    description: "Clear ccache before compiling"
+    default: "false"
+  docker_image:
+    description: "Armbian docker image flavour (resolute / noble / ...)"
+    default: "resolute"
+  kernel_sign:
+    description: "Kernel custom signature (suffix of uname -r), e.g. -custom"
+    default: "-custom"
+  config_flavor:
+    description: "OPHUB kernel config flavor (stable / rk3588 / rk35xx / h6 ...)"
+    default: "stable"
+  compress_format:
+    description: "initrd compression format (gzip / lzma / xz / zstd / lz4); empty = OPHUB default"
+    default: ""
+  kernel_config_extra:
+    description: "Extra kernel config fragment (see config/kernel/config.fragment)"
+    default: ""
+  kernel_modules_extra:
+    description: "Extra external modules (see config/kernel/modules.txt), ';' separated"
+    default: ""
+  kernel_modules_remove:
+    description: "Modules to remove (names or globs)"
+    default: ""
+  use_patches:
+    description: "Apply patches from config/kernel/patches"
+    default: "true"
+  github_token:
+    description: "Token used to read the kernel source commit hash (API rate limit)"
+    required: true
+
+outputs:
+  output_path:
+    description: "Directory with the kernel tarballs"
+    value: ${{ steps.result.outputs.output_path }}
+  versions:
+    description: "Compiled kernel versions joined with _ (e.g. 6.12.58_6.18.2)"
+    value: ${{ steps.result.outputs.versions }}
+
+runs:
+  using: composite
+  steps:
+    - name: Get kernel source commit hash
+      id: kernelhash
+      shell: bash
+      env:
+        KERNEL_SOURCE: ${{ inputs.kernel_source }}
+        KERNEL_VERSION: ${{ inputs.kernel_version }}
+        GH_TOKEN: ${{ inputs.github_token }}
+      run: |
+        owner="${KERNEL_SOURCE%%@*}"
+        owner="${owner%%/*}"
+        api_url="https://api.github.com/repos/${owner}/linux-${KERNEL_VERSION}/git/ref/heads/main"
+        source_hash=$(curl -fsSL -m 20 \
+            -H "Accept: application/vnd.github+json" \
+            -H "Authorization: Bearer ${GH_TOKEN}" \
+            "${api_url}" | jq -r '.object.sha' 2>/dev/null || true)
+        [[ -z "${source_hash}" || "${source_hash}" == "null" ]] && source_hash="${GITHUB_SHA}"
+        echo "source_hash=${source_hash}" >> "${GITHUB_ENV}"
+
+    - name: Cache ccache
+      uses: actions/cache@v5
+      with:
+        path: /builder/ccache
+        key: kernel-${{ inputs.kernel_toolchain }}-${{ inputs.kernel_version }}-${{ env.source_hash }}
+        restore-keys: |
+          kernel-${{ inputs.kernel_toolchain }}-${{ inputs.kernel_version }}-
+
+    - name: Prepare customisations (config, patches, external modules)
+      id: prep
+      shell: bash
+      env:
+        WORKSPACE: ${{ github.workspace }}
+        BUILD_ROOT: /builder
+        CONFIG_FLAVOR: ${{ inputs.config_flavor }}
+        KERNEL_CONFIG_EXTRA: ${{ inputs.kernel_config_extra }}
+        KERNEL_MODULES_EXTRA: ${{ inputs.kernel_modules_extra }}
+        KERNEL_MODULES_REMOVE: ${{ inputs.kernel_modules_remove }}
+        USE_PATCHES: ${{ inputs.use_patches }}
+        KERNEL_PACKAGE: ${{ inputs.kernel_package }}
+        DELETE_SOURCE: ${{ inputs.delete_source }}
+      run: bash "${GITHUB_WORKSPACE}/scripts/kernel_prepare.sh"
+
+    - name: Compile the kernel [ ${{ inputs.kernel_version }} ]
+      uses: ophub/amlogic-s9xxx-armbian@main
+      with:
+        build_target: kernel
+        kernel_source: ${{ inputs.kernel_source }}
+        kernel_version: ${{ inputs.kernel_version }}
+        kernel_auto: ${{ inputs.kernel_auto }}
+        delete_source: ${{ steps.prep.outputs.delete_source_effective }}
+        kernel_package: ${{ inputs.kernel_package }}
+        kernel_sign: ${{ inputs.kernel_sign }}
+        kernel_toolchain: ${{ inputs.kernel_toolchain }}
+        ccache_clear: ${{ inputs.ccache_clear }}
+        compress_format: ${{ inputs.compress_format }}
+        config_flavor: ${{ steps.prep.outputs.config_flavor_arg }}
+        kernel_config: ${{ steps.prep.outputs.kernel_config_dir }}
+        kernel_patch: ${{ steps.prep.outputs.kernel_patch_dir }}
+        auto_patch: ${{ steps.prep.outputs.auto_patch }}
+        docker_hostpath: /builder
+        docker_image: ophub/armbian-${{ inputs.docker_image }}:arm64
+
+    - name: Post-process kernel (external modules, removals, repack)
+      shell: bash
+      env:
+        WORKSPACE: ${{ github.workspace }}
+        BUILD_ROOT: /builder
+        KERNEL_SIGN: ${{ inputs.kernel_sign }}
+        KERNEL_TOOLCHAIN: ${{ inputs.kernel_toolchain }}
+        KERNEL_CONFIG_EXTRA: ${{ inputs.kernel_config_extra }}
+        KERNEL_DELETE_SOURCE: ${{ inputs.delete_source }}
+        NEED_EXT_BUILD: ${{ steps.prep.outputs.need_ext_build }}
+        NEED_POST: ${{ steps.prep.outputs.need_post }}
+      run: bash "${GITHUB_WORKSPACE}/scripts/kernel_post.sh"
+
+    - name: Collect results
+      id: result
+      shell: bash
+      run: |
+        echo "output_path=${PACKAGED_OUTPUTPATH}" >> "${GITHUB_OUTPUT}"
+        echo "versions=${PACKAGED_OUTPUTTAGS}" >> "${GITHUB_OUTPUT}"
+        echo "Kernel output: ${PACKAGED_OUTPUTPATH} (versions: ${PACKAGED_OUTPUTTAGS})"
+        ls -lh "${PACKAGED_OUTPUTPATH}" || true

@@ -1,0 +1,28 @@
+# =============================================================================
+# modules.txt - modul kernel EKSTERNAL (out-of-tree) yang ikut di-compile
+# =============================================================================
+# Dibangun setelah kernel OPHUB selesai dikompilasi, memakai toolchain & source tree
+# yang sama, lalu dimasukkan ke modules-<versi>.tar.gz (folder extra/<nama>/).
+# Hasilnya otomatis ikut ke image OpenWrt dan release kernel.
+#
+# Format (satu modul per baris; di input `kernel_modules_extra` dipisah dengan ';'):
+#   nama | sumber | ref | subdir | make_args | autoload
+#
+#   nama       nama proyek (huruf/angka . _ -)
+#   sumber     URL git (https/git/ssh)  ATAU  local:config/kernel/external/<folder>
+#   ref        opsional: branch / tag / commit
+#   subdir     opsional: sub-folder tempat Makefile berada (mis. src)
+#   make_args  opsional: argumen make, pisah spasi (mis. ENABLE_X=y). Token khusus
+#              `@native` = jalankan Makefile proyek sendiri (bukan kbuild M=)
+#   autoload   yes (default) / no -> tulis nama .ko ke /etc/modules.d image
+#
+# Singkatan:  nama=URL[@ref]
+#
+# Contoh (GANTI dengan repo yang Anda percaya & sudah dicek kompatibel dengan kernel):
+#   mydriver | https://github.com/USER/mydriver.git | main | src | | yes
+#   mylocal  | local:config/kernel/external/mylocal
+#
+# CATATAN: driver yang bentrok dengan driver bawaan kernel (mis. NIC r8125 vs r8169)
+# perlu blacklist di config/image-files/etc/modprobe.d/ dan/atau hapus modul bawaan
+# lewat config/kernel/modules-remove.txt.
+# =============================================================================

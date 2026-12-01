@@ -1,0 +1,12 @@
+# =============================================================================
+# sources.txt - feed / repo paket tambahan (pihak ketiga)
+# -----------------------------------------------------------------------------
+# Format (satu per baris, atau dipisah ';' di input `extra_sources`):
+#   feed <nama> <url-git> [branch]   -> ditambahkan ke feeds.conf.default (src-git)
+#   pkg  <nama> <url-git> [branch]   -> di-clone langsung ke package/<nama>
+# Contoh (hapus tanda # lalu sesuaikan):
+#   feed mypackages https://github.com/USER/openwrt-packages main
+#   pkg  luci-app-foo https://github.com/USER/luci-app-foo main
+# Setelah menambah sumber, tambahkan nama paketnya di packages.txt atau input
+# `extra_packages` (mis. luci-app-foo).
+# =============================================================================

@@ -1,0 +1,110 @@
+{
+  "fingerprints": {
+    "armbian/action.yml": "baa49942166933ab7e7951bee8f506b64ae3f35216423e831f6c12e0a9b2bc07",
+    "armbian/armbian_compile_kernel.sh": "9f7affc3974e5cb294058bbc5f730e7bd6a1be42366cff44cc17c1000b75cb84",
+    "armbian/kernel-opts": "e7d5200f2d8a630eae3ebe5a92a1c8f89db3e975b1aa2f2179c5b439c1616f40",
+    "armbian/recompile": "c310e159d967dadf1be62d9ec8f1d7ca795470b4ee342d50c10158229872aed2",
+    "openwrt/action.yml": "fd05b434dde9dae53fb433ec56dd4610f8543c6af09c199601a39270ae8e3efd",
+    "openwrt/build-openwrt-system-image.yml": "78c23e331ba9d075c1ea99a8669d7a87587c94b4cce27f2e1016eb5e0ae1f455",
+    "openwrt/compile-kernel.yml": "75a092921ed397386eab102d4996cf9e742b02aecb0df69b893cbda82a9971cf",
+    "openwrt/diy-part2.sh": "7b7d326734a42504a27772e00e78bb17dd88eedde6f2f736e6da74f3ec3cd8f9",
+    "openwrt/model_database.conf": "2e0a211b4c51c27b34b1ddb10b9e088e7d1bafdac72896fc93865bfe85dcc7a6",
+    "openwrt/remake": "c50d88abdca7cb2aac425617d45a6fc60330381a86aee6b92f16a1480f108690",
+    "upload/action.yml": "bd28a6f25f1a586e53bb72418898ed99d77a3e2ac32f97111f176cdb26ac8763"
+  },
+  "generator_version": 1,
+  "openwrt_releases": [
+    "v25.12.6",
+    "v25.12.5",
+    "v24.10.8"
+  ],
+  "values": {
+    "action_armbian": "ophub/amlogic-s9xxx-armbian@main",
+    "action_cache": "actions/cache@v5",
+    "action_checkout": "actions/checkout@v6",
+    "action_download_artifact": "actions/download-artifact@v8",
+    "action_openwrt": "ophub/amlogic-s9xxx-openwrt@main",
+    "action_upload": "ophub/upload-to-releases@main",
+    "action_upload_artifact": "actions/upload-artifact@v7",
+    "board_count": 254,
+    "container": "armbian-ophub",
+    "container_path": "/opt/kernel/compile-kernel",
+    "default_tags": "stable",
+    "docker_image_default": "resolute",
+    "docker_image_expr": "ophub/armbian-${{ inputs.docker_image }}:arm64",
+    "docker_image_options": [
+      "trixie",
+      "bookworm",
+      "resolute",
+      "noble"
+    ],
+    "kcfg_branch": "main",
+    "kcfg_default_flavor": "stable",
+    "kcfg_path": "kernel-config/release",
+    "kcfg_repo": "https://github.com/ophub/kernel",
+    "kernel_package_default": "all",
+    "kernel_package_options": [
+      "all",
+      "dtbs"
+    ],
+    "kernel_source_default": "ophub",
+    "kernel_source_options": [
+      "unifreq",
+      "ophub"
+    ],
+    "kernel_toolchain_default": "gcc",
+    "kernel_toolchain_options": [
+      "clang",
+      "gcc",
+      "gcc-15.3.rel2",
+      "gcc-15.3",
+      "gcc-15.2",
+      "gcc-14.3",
+      "gcc-14.2"
+    ],
+    "kernel_usage_default": "stable",
+    "kernel_usage_options": [
+      "stable",
+      "flippy",
+      "beta"
+    ],
+    "kernel_version_default": "6.18.y",
+    "kernel_version_options": [
+      "all",
+      "5.10.y",
+      "5.15.y",
+      "6.1.y",
+      "6.6.y",
+      "6.12.y",
+      "6.18.y"
+    ],
+    "luci_branch": "main",
+    "luci_url": "https://github.com/ophub/luci-app-amlogic.git",
+    "openwrt_action_path": "ophub/amlogic-s9xxx-openwrt/main",
+    "openwrt_kernel_default": "6.12.y_6.18.y",
+    "openwrt_kernel_options": [
+      "5.10.y",
+      "5.15.y",
+      "6.1.y",
+      "6.6.y",
+      "6.12.y",
+      "6.18.y",
+      "5.10.y_5.15.y",
+      "6.1.y_6.6.y",
+      "6.12.y_6.18.y",
+      "6.1.y_6.12.y",
+      "6.1.y_6.18.y"
+    ],
+    "openwrt_repo": "ophub/amlogic-s9xxx-openwrt",
+    "runs_on_kernel": "ubuntu-26.04-arm",
+    "runs_on_openwrt": "ubuntu-24.04",
+    "scripts_sha256": {
+      "disk": "8617a8673ba96f6ed1cebb19b195ec5ce5d6f602f82af685b9f603fd8d5d5ed5",
+      "init_kernel": "8659ede8ade4cf9e831d89e9ba1e76ccd48c3acc19606dccec3aa53cf3b89440",
+      "init_openwrt": "168f6ebc7b39a3f59bb57ddae102c5d3ca3b045924a638a3a7c9fc3af5ce7741"
+    },
+    "shadow_hash": "$1$V4UetPzk$CYXluq4wUazHjmCDBCqXF.",
+    "specific_5xy": "5.10.y 5.15.y",
+    "specific_6xy": "6.1.y 6.6.y 6.12.y 6.18.y"
+  }
+}
