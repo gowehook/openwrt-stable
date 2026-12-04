@@ -43,7 +43,8 @@ Kernel kustom (jika `kernel_publish`) di Release `kernel_stable` / `kernel_flipp
 | `openwrt_kernel` | seri kernel, mis. `6.12.y_6.18.y` |
 | `kernel_sign` | **signature/nama kernel**, mis. `-nama` → `uname -r` = `6.12.58-nama` |
 | `kernel_usage` | keluarga tag kernel: `stable` / `flippy` / `beta` |
-| `kernel_modules_extra` | modul kernel **eksternal** yang ditambah: `nama\|git-url\|ref\|subdir\|make-args\|autoload` dipisah `;` |
+| `kernel_modules_extra` | modul kernel **eksternal**: `nama\|git-url\|ref\|subdir\|make-args\|autoload\|patches\|kernel` dipisah `;` (patch + syarat versi: lihat `docs/EXTERNAL-MODULES.md`) |
+| `recipes` | paket fitur dari `config/recipes/*.conf` (modul + patch + paket + sumber), mis. `oaf,rtl8189fs` |
 | `kernel_modules_remove` | modul bawaan kernel yang **dihapus** (nama atau glob) |
 | `kernel_config_extra` | ubah `.config` kernel: `CONFIG_FOO=m; -CONFIG_BAR` |
 | `kernel_publish` | publikasikan kernel ke Release `kernel_<usage>` (untuk update kernel online) |
@@ -77,8 +78,9 @@ config/
    ├─ modules.txt        modul kernel eksternal (tambah)
    ├─ modules-remove.txt modul bawaan kernel yang dihapus
    ├─ config.fragment    perubahan .config kernel
-   ├─ patches/           patch kernel (*.patch)
+   ├─ patches/           patch untuk SOURCE KERNEL (*.patch)
    └─ external/          source modul eksternal milik sendiri
+config/recipes/          bundel fitur (modul + patch + paket + sumber), aktif via input `recipes`
 ```
 
 **Paket.** Edit `config/openwrt/packages.txt` atau isi input `extra_packages`. `-paket` menghapus paket
@@ -87,6 +89,12 @@ config/
 
 **uci-defaults.** Taruh skrip di `config/openwrt/files/etc/uci-defaults/` (file `*.sample` tidak ikut),
 atau pakai input `uci_defaults_inline`. Dijalankan sekali pada boot pertama.
+
+**Modul kernel eksternal, patch, dan recipe** (untuk pengguna lanjut): baca `docs/EXTERNAL-MODULES.md`.
+Ringkasnya: tiap modul punya kolom `patches` (patch untuk source modul, URL raw atau berkas di repo, dengan syarat
+versi kernel seperti `>=6.12.101:`) dan kolom `kernel` (modul hanya dibangun untuk kernel yang cocok). Patch diuji
+terhadap source modul *sebelum* compile kernel dimulai. Paket userspace TIDAK ditambahkan otomatis: Anda yang
+memutuskannya lewat `extra_packages` / `extra_sources` atau sebuah recipe.
 
 **Modul kernel eksternal.** Dibangun *setelah* kernel OPHUB selesai, dengan toolchain & source tree yang sama,
 lalu dimasukkan ke `modules-<versi>.tar.gz` (`extra/<nama>/`), `depmod` dijalankan ulang, `sha256sums` dan paket
@@ -153,8 +161,13 @@ File **generated** (`.github/**`, `scripts/**`, `docs/**`, `tools/**`) selalu di
   (`rk3588`, `rk35xx`, `s905x4`, …) otomatis dilewati pada mode `compile`/`release`; gunakan `kernel_mode=ophub`
   untuk board tersebut. Board yang hanya mendukung kernel 6.18 dilewati bila Anda hanya memilih 6.12, dst.
   Ringkasan yang dilewati muncul di *Job summary*.
-- Compile kernel butuh runner **`ubuntu-26.04-arm`** (gratis untuk repo publik; repo privat butuh larger runner).
-- Waktu build OpenWrt dari source (termasuk toolchain) ± 1,5–3 jam; limit GitHub per job 6 jam.
+- Compile kernel butuh runner **`ubuntu-26.04-arm`**. Sejak Januari 2026 runner arm64 standar juga tersedia di repo
+  privat, tetapi hanya **2 vCPU** (repo publik: 4 vCPU, gratis tanpa batas) dan memakai kuota menit paket Anda.
+- Waktu build OpenWrt dari source (termasuk toolchain) ± 1,5–3 jam di repo publik (4 vCPU); di repo **privat**
+  (2 vCPU) bisa 4–5 jam atau lebih. Limit GitHub per job 6 jam: compile kernel di runner 2 vCPU berisiko mendekati
+  batas itu, jadi untuk `kernel_mode=compile` repo publik jauh lebih aman (jangan simpan rahasia di `config/`).
+- `kernel_sign`, `kernel_modules_*`, `kernel_config_extra` **hanya berlaku** bila `kernel_mode=compile`. Pada mode
+  `ophub`/`release` kernel sudah jadi (mis. `6.12.x-ophub`), sehingga workflow berhenti dengan error bila opsi itu terisi.
 - OpenWrt 24.10 sudah **EOL** (versi stabil resmi terbaru ada di dropdown `latest-stable`).
 - Modul kernel eksternal ikut sumber pihak ketiga: **periksa kode & lisensinya**; kompatibilitas dengan seri kernel
   tertentu (mis. 6.18) tidak dijamin.
@@ -166,7 +179,7 @@ File **generated** (`.github/**`, `scripts/**`, `docs/**`, `tools/**`) selalu di
 ```
 .github/workflows/   build-openwrt-image.yml · compile-kernel.yml
 .github/actions/     prepare-runner · kernel-build
-scripts/             resolve_openwrt_ref.py · select_boards.py · openwrt_config.py · openwrt-build.sh
+scripts/             resolve_openwrt_ref.py · select_boards.py · openwrt_config.py · openwrt-build.sh · recipes.py
                      kernel_prepare.sh · kernel_post.sh · kernel_modules_build.sh · kernel_config.py
                      kernel_ext.py · kernel_repack.py · ophub-upstream.env (generated)
 config/              kustomisasi Anda

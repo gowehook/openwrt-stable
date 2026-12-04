@@ -39,6 +39,8 @@ else
             sleep 3
         fi
         cp -f "${SCRIPT_DIR}/kernel_modules_build.sh" "${EXT}/kernel_modules_build.sh"
+        # Decide, per compiled kernel, which modules to build and which patches to apply.
+        python3 "${SCRIPT_DIR}/kernel_ext.py" plan --ext "${EXT}" --trees "${BUILD_ROOT}/compile-kernel/kernel"
         echo "::group::Build external kernel modules"
         docker exec \
             -e KSRC_ROOT="${CPATH}/kernel" -e EXT_DIR="${CPATH}/ext" \
@@ -55,7 +57,8 @@ else
             ver="$(grep -m1 -oE '^# Linux/arm64 [0-9]+\.[0-9]+' "${tree}.config" | awk '{print $3}')"
             [[ -n "${ver}" ]] || continue
             python3 "${SCRIPT_DIR}/kernel_config.py" verify --config "${tree}.config" --series "${ver}" \
-                --file "${WORKSPACE}/config/kernel/config.fragment" --spec "${KERNEL_CONFIG_EXTRA:-}" || true
+                --file "${WORKSPACE}/config/kernel/config.fragment" --file "${EXT}/recipes/config.fragment" \
+                --spec "${KERNEL_CONFIG_EXTRA:-}" || true
         done
     fi
 

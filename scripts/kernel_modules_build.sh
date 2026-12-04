@@ -66,33 +66,63 @@ info "Toolchain: ${TOOLCHAIN} | CROSS_COMPILE=${CROSS_COMPILE} | jobs=${JOBS}"
 
 mkdir -p "${STAGE}" "${WORK}"
 
-#---- fetch sources once ---------------------------------------------------------
+#---- sources are fetched lazily, once per module ---------------------------------
 declare -A SRC_DIR
-while IFS='|' read -r -u 3 name kind src ref subdir margs auto; do
-    [[ -n "${name}" ]] || continue
-    dest="${WORK}/src-${name}"
+declare -A SRC_FAILED
+ensure_src() { # name kind src ref
+    local name="$1" kind="$2" src="$3" ref="$4" dest="${WORK}/src-$1"
+    [[ -n "${SRC_DIR[${name}]:-}" ]] && return 0
+    [[ -n "${SRC_FAILED[${name}]:-}" ]] && return 1
     rm -rf "${dest}"
     if [[ "${kind}" == "git" ]]; then
         info "Fetching ${name} from ${src} ${ref:+(ref: ${ref})}"
         if [[ -n "${ref}" ]]; then
             git clone --depth=1 -b "${ref}" "${src}" "${dest}" 2>/dev/null ||
-                { git clone "${src}" "${dest}" && git -C "${dest}" checkout -q "${ref}"; }
+                { rm -rf "${dest}"; git clone "${src}" "${dest}" && git -C "${dest}" checkout -q "${ref}"; }
         else
             git clone --depth=1 "${src}" "${dest}"
         fi
-        if [[ $? -ne 0 ]]; then err "Cannot fetch ${name}"; failures=$((failures + 1)); continue; fi
+        if [[ $? -ne 0 ]]; then
+            err "Cannot fetch ${name}"
+            SRC_FAILED["${name}"]=1
+            return 1
+        fi
     else
-        [[ -d "${EXT_DIR}/src/${name}" ]] || { err "Local source for ${name} missing"; failures=$((failures + 1)); continue; }
+        if [[ ! -d "${EXT_DIR}/src/${name}" ]]; then
+            err "Local source for ${name} missing"
+            SRC_FAILED["${name}"]=1
+            return 1
+        fi
         cp -a "${EXT_DIR}/src/${name}" "${dest}"
     fi
     SRC_DIR["${name}"]="${dest}"
-done 3<"${LIST}"
+}
+
+apply_patches() { # name dir patchfile...
+    local name="$1" dir="$2" pf rc
+    shift 2
+    for pf in "$@"; do
+        local file="${EXT_DIR}/patches/${name}/${pf}"
+        [[ -f "${file}" ]] || { err "${name}: patch file ${pf} missing"; return 1; }
+        rc=1
+        for lvl in -p1 -p0; do
+            if patch "${lvl}" --no-backup-if-mismatch -s -d "${dir}" -i "${file}"; then
+                info "${name}: applied patch ${pf} (${lvl})"
+                rc=0
+                break
+            fi
+        done
+        [[ ${rc} -eq 0 ]] || { err "${name}: patch ${pf} does not apply"; return 1; }
+    done
+}
 
 #---- build against every compiled kernel tree -----------------------------------
 built_any=0
+trees_seen=0
 for tree in "${KSRC_ROOT}"/*/; do
     tree="${tree%/}"
     [[ -f "${tree}/.config" && -f "${tree}/Module.symvers" ]] || continue
+    trees_seen=1
     if [[ -s "${tree}/include/config/kernel.release" ]]; then
         kver="$(cat "${tree}/include/config/kernel.release")"
     else
@@ -100,14 +130,19 @@ for tree in "${KSRC_ROOT}"/*/; do
     fi
     [[ -n "${kver}" ]] || { err "Cannot determine kernel release for ${tree}"; failures=$((failures + 1)); continue; }
     info "== Kernel tree ${tree##*/}  (release ${kver})"
-    : >"${STAGE}/${kver}.manifest.tmp"
+    plan="${EXT_DIR}/plan/${tree##*/}.list"
+    [[ -f "${plan}" ]] || { err "No build plan for ${tree##*/} (run: kernel_ext.py plan)"; failures=$((failures + 1)); continue; }
+    [[ -s "${plan}" ]] || { info "No external module applies to kernel ${kver}."; continue; }
 
-    while IFS='|' read -r -u 3 name kind src ref subdir margs auto; do
-        [[ -n "${name}" && -n "${SRC_DIR[${name}]:-}" ]] || continue
+    while IFS='|' read -r -u 3 name kind src ref subdir margs auto patches; do
+        [[ -n "${name}" ]] || continue
+        ensure_src "${name}" "${kind}" "${src}" "${ref}" || { failures=$((failures + 1)); continue; }
         bdir="${WORK}/build-${kver}/${name}"
         rm -rf "${bdir}"
         mkdir -p "$(dirname "${bdir}")"
         cp -a "${SRC_DIR[${name}]}" "${bdir}"
+        # shellcheck disable=SC2086
+        apply_patches "${name}" "${bdir}" ${patches} || { failures=$((failures + 1)); continue; }
         mdir="${bdir}${subdir:+/${subdir}}"
         [[ -d "${mdir}" ]] || { err "${name}: subdir '${subdir}' not found"; failures=$((failures + 1)); continue; }
 
@@ -153,11 +188,10 @@ for tree in "${KSRC_ROOT}"/*/; do
         echo "${name}|${auto:-yes}|${names_csv}" >>"${STAGE}/${kver}/manifest.txt"
         ok "${name}: ${#kos[@]} module(s) -> ${names_csv}"
         built_any=1
-    done 3<"${LIST}"
-    rm -f "${STAGE}/${kver}.manifest.tmp"
+    done 3<"${plan}"
 done
 
-[[ ${built_any} -eq 1 ]] || { err "No kernel tree was found to build against (is delete_source=true?)"; exit 1; }
+[[ ${trees_seen} -eq 1 ]] || { err "No compiled kernel tree was found to build against (is delete_source=true?)"; exit 1; }
 if [[ ${failures} -gt 0 ]]; then
     err "${failures} problem(s) while building external modules."
     [[ "${EXT_ALLOW_FAIL}" == "true" ]] || exit 1

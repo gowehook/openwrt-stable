@@ -47,6 +47,9 @@ inputs:
   kernel_modules_remove:
     description: "Modules to remove (names or globs)"
     default: ""
+  recipes:
+    description: "Recipe names (config/recipes/*.conf), comma separated"
+    default: ""
   use_patches:
     description: "Apply patches from config/kernel/patches"
     default: "true"
@@ -101,6 +104,8 @@ runs:
         KERNEL_CONFIG_EXTRA: ${{ inputs.kernel_config_extra }}
         KERNEL_MODULES_EXTRA: ${{ inputs.kernel_modules_extra }}
         KERNEL_MODULES_REMOVE: ${{ inputs.kernel_modules_remove }}
+        RECIPES: ${{ inputs.recipes }}
+        KERNEL_SERIES: ${{ inputs.kernel_version }}
         USE_PATCHES: ${{ inputs.use_patches }}
         KERNEL_PACKAGE: ${{ inputs.kernel_package }}
         DELETE_SOURCE: ${{ inputs.delete_source }}

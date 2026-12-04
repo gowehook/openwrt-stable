@@ -38,7 +38,7 @@ on:
         default: "all"
         type: string
       kernel_mode:
-        description: "Kernel: compile = build custom kernel now | release = use kernels from a Release of this repo | ophub = official ophub/kernel"
+        description: "Kernel: compile = build custom kernel now (REQUIRED for kernel_sign / modules / config) | release = kernels from a Release of this repo | ophub = official ophub/kernel (signature stays -ophub)"
         required: false
         default: "compile"
         type: choice
@@ -64,7 +64,7 @@ on:
           - "6.1.y_6.12.y"
           - "6.1.y_6.18.y"
       kernel_sign:
-        description: "[compile/release] Kernel signature / name, e.g. -myname"
+        description: "[compile only] Kernel signature / name, e.g. -myname (needs kernel_mode=compile)"
         required: false
         default: "-custom"
         type: string
@@ -78,7 +78,7 @@ on:
           - "flippy"
           - "beta"
       kernel_modules_extra:
-        description: "[compile] Extra external kernel modules: name|git-url|ref|subdir|make-args|autoload ; separated by ';'"
+        description: "[compile] Extra external kernel modules: name|git-url|ref|subdir|make-args|autoload|patches|kernel ; separated by ';' (docs/EXTERNAL-MODULES.md)"
         required: false
         default: ""
         type: string
@@ -89,6 +89,11 @@ on:
         type: string
       kernel_config_extra:
         description: "[compile] Kernel config changes, e.g. CONFIG_FOO=m; -CONFIG_BAR"
+        required: false
+        default: ""
+        type: string
+      recipes:
+        description: "Recipe bundles from config/recipes/*.conf, comma separated (e.g. oaf,rtl8189fs); kernel parts need kernel_mode=compile"
         required: false
         default: ""
         type: string
@@ -220,6 +225,30 @@ jobs:
           CUSTOM_REF: ${{ inputs.openwrt_custom_ref }}
         run: python3 scripts/resolve_openwrt_ref.py "${SELECTOR}" --custom "${CUSTOM_REF}"
 
+      - name: Check recipes and kernel options against kernel_mode
+        env:
+          KERNEL_MODE: ${{ inputs.kernel_mode }}
+          KERNEL_SIGN: ${{ inputs.kernel_sign }}
+          MODULES_EXTRA: ${{ inputs.kernel_modules_extra }}
+          MODULES_REMOVE: ${{ inputs.kernel_modules_remove }}
+          CONFIG_EXTRA: ${{ inputs.kernel_config_extra }}
+          RECIPES: ${{ inputs.recipes }}
+        run: |
+          python3 scripts/recipes.py check --names "${RECIPES}" --dir config/recipes
+          # These options only take effect when the kernel is compiled in this run.
+          [[ "${KERNEL_MODE}" == "compile" ]] && exit 0
+          ignored=()
+          sign="${KERNEL_SIGN// /}"
+          [[ -n "${sign}" && "${sign}" != "-custom" && "${sign}" != "custom" ]] && ignored+=("kernel_sign")
+          [[ -n "${MODULES_EXTRA//[[:space:]]/}" ]] && ignored+=("kernel_modules_extra")
+          [[ -n "${MODULES_REMOVE//[[:space:]]/}" ]] && ignored+=("kernel_modules_remove")
+          [[ -n "${CONFIG_EXTRA//[[:space:]]/}" ]] && ignored+=("kernel_config_extra")
+          python3 scripts/recipes.py has-kernel --names "${RECIPES}" --dir config/recipes && ignored+=("recipes (kernel parts)")
+          if [[ ${#ignored[@]} -gt 0 ]]; then
+            echo "::error::kernel_mode=${KERNEL_MODE} uses a prebuilt kernel, so these inputs would be IGNORED: ${ignored[*]}. Set kernel_mode=compile to apply them, or clear them."
+            exit 1
+          fi
+
       - name: Validate inputs and compute names
         id: names
         env:
@@ -325,6 +354,7 @@ jobs:
           kernel_config_extra: ${{ inputs.kernel_config_extra }}
           kernel_modules_extra: ${{ inputs.kernel_modules_extra }}
           kernel_modules_remove: ${{ inputs.kernel_modules_remove }}
+          recipes: ${{ inputs.recipes }}
           github_token: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Upload kernel as workflow artifact
@@ -369,6 +399,7 @@ jobs:
       EXTRA_SOURCES: ${{ inputs.extra_sources }}
       EXTRA_CONFIG: ${{ inputs.extra_config }}
       UCI_INLINE: ${{ inputs.uci_defaults_inline }}
+      RECIPES: ${{ inputs.recipes }}
       REPO_SLUG: ${{ github.repository }}
       KERNEL_MODE: ${{ inputs.kernel_mode }}
       KERNEL_REPO_SLUG: ${{ needs.prepare.outputs.kernel_repo_slug }}

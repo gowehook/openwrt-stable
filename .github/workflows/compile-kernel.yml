@@ -44,7 +44,7 @@ on:
           - "flippy"
           - "beta"
       kernel_modules_extra:
-        description: "Extra external modules: name|git-url|ref|subdir|make-args|autoload ; separated by ';' (also config/kernel/modules.txt)"
+        description: "Extra external modules: name|git-url|ref|subdir|make-args|autoload|patches|kernel ; separated by ';' (also config/kernel/modules.txt; see docs/EXTERNAL-MODULES.md)"
         required: false
         default: ""
         type: string
@@ -55,6 +55,11 @@ on:
         type: string
       kernel_config_extra:
         description: "Kernel config changes, e.g. CONFIG_FOO=m; -CONFIG_BAR (also config/kernel/config.fragment)"
+        required: false
+        default: ""
+        type: string
+      recipes:
+        description: "Recipe bundles from config/recipes/*.conf, comma separated (kernel parts are used: modules, patches, config)"
         required: false
         default: ""
         type: string
@@ -131,6 +136,14 @@ jobs:
       matrix: ${{ steps.set-matrix.outputs.matrix }}
       sign: ${{ steps.set-matrix.outputs.sign }}
     steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Validate recipes
+        env:
+          RECIPES: ${{ inputs.recipes }}
+        run: python3 scripts/recipes.py check --names "${RECIPES}" --dir config/recipes
+
       - name: Validate inputs and set build matrix
         id: set-matrix
         env:
@@ -190,6 +203,7 @@ jobs:
           kernel_config_extra: ${{ inputs.kernel_config_extra }}
           kernel_modules_extra: ${{ inputs.kernel_modules_extra }}
           kernel_modules_remove: ${{ inputs.kernel_modules_remove }}
+          recipes: ${{ inputs.recipes }}
           use_patches: ${{ inputs.use_patches }}
           github_token: ${{ secrets.GITHUB_TOKEN }}
 

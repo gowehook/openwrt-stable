@@ -1,29 +1,41 @@
 #!/usr/bin/env python3
-"""Normalize external kernel module / module removal specs (stdlib only).
+"""External kernel module helper (stdlib only).
 
-External module spec (one per line in config/kernel/modules.txt, or ';' separated in
-the `kernel_modules_extra` workflow input):
+External module spec (one per line in config/kernel/modules.txt or in a recipe; or ';'
+separated in the `kernel_modules_extra` workflow input):
 
-    name | source | ref | subdir | make_args | autoload
+    name | source | ref | subdir | make_args | autoload | patches | kernel
 
   name       module/project name (letters, digits, . _ -)
   source     git URL (https/git/ssh)  OR  local:<path inside this repo>
-  ref        optional branch/tag/commit (git sources only)
+  ref        optional branch / tag / commit SHA (git sources only)
   subdir     optional sub directory that contains the Makefile (e.g. src)
   make_args  optional extra make arguments, space separated (KEY=value ...)
              special token  @native  = run the project's own Makefile instead of kbuild
   autoload   yes (default) | no  -> add the built .ko names to /etc/modules.d in the image
+  patches    optional, space separated list of patches for the MODULE source:
+               [CONDITION:]https://host/file.patch      or      [CONDITION:]local:path/in/repo.patch
+             CONDITION = kernel version test, e.g.  >=6.12.101   <6.13   >=6.1&<6.12  (AND with &)
+             a patch with a CONDITION is applied only when the condition holds for the kernel
+             being built (tried with -p1, then -p0)
+  kernel     optional CONDITION: build this module only for matching kernels (others skipped)
 
 Shorthand:  name=URL[@ref]
 
 Removal spec (config/kernel/modules-remove.txt or `kernel_modules_remove`):
   module name (e.g. xt_FULLCONENAT) or a glob matched against the path relative to the
   modules dir (e.g. kernel/drivers/net/wireless/ath/*).
+
+Sub-commands: modules | remove | cond | fetch | plan | preflight
 """
 import argparse
 import os
 import re
+import shutil
+import subprocess
 import sys
+import tempfile
+import urllib.request
 
 NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 REF_RE = re.compile(r"^[A-Za-z0-9._/\-]*$")
@@ -31,11 +43,20 @@ SUBDIR_RE = re.compile(r"^[A-Za-z0-9._/\-]*$")
 ARGS_RE = re.compile(r"^[A-Za-z0-9_=./:@,+\- ]*$")
 PATTERN_RE = re.compile(r"^[A-Za-z0-9_.*?/\[\]\-]+$")
 GIT_RE = re.compile(r"^(https://|git://|ssh://|git@)")
+CMP = r"(?:<=|>=|==|!=|<|>|=)\d+(?:\.\d+){0,2}"
+COND_RE = re.compile(rf"^{CMP}(?:&{CMP})*$")
+URL_SAFE_RE = re.compile(r"^https://[A-Za-z0-9._~:/?=%+@,\-]+$")
+LOCAL_SAFE_RE = re.compile(r"^[A-Za-z0-9._/\-]+$")
+MAX_PATCH_BYTES = 2 * 1024 * 1024
 
 
 def die(msg):
     print(f"::error::{msg}", file=sys.stderr)
     sys.exit(1)
+
+
+def warn(msg):
+    print(f"::warning::{msg}")
 
 
 def read_file(path):
@@ -45,6 +66,56 @@ def read_file(path):
     return ""
 
 
+def read_files(paths):
+    return "\n".join(read_file(p) for p in (paths or []))
+
+
+# --------------------------------------------------------------------------- version conditions
+def parse_ver(text):
+    parts = [int(x) for x in text.split(".")]
+    return tuple((parts + [0, 0, 0])[:3]), len(parts)
+
+
+def cond_match(cond, kver):
+    """cond: '>=6.12.101&<6.13' ; kver: tuple (major, minor, sub) or 'X.Y.Z[-suffix]'."""
+    if not cond:
+        return True
+    if isinstance(kver, str):
+        m = re.match(r"^(\d+)\.(\d+)(?:\.(\d+))?", kver)
+        if not m:
+            raise ValueError(f"bad kernel version {kver!r}")
+        kver = (int(m.group(1)), int(m.group(2)), int(m.group(3) or 0))
+    kver = tuple(kver)
+    for part in cond.split("&"):
+        m = re.match(r"^(<=|>=|==|!=|<|>|=)(\d+(?:\.\d+){0,2})$", part)
+        if not m:
+            raise ValueError(f"bad condition {part!r}")
+        op, (ver, ncomp) = m.group(1), parse_ver(m.group(2))
+        prefix_equal = kver[:ncomp] == ver[:ncomp]
+        ok = {"<": kver < ver, "<=": kver <= ver, ">": kver > ver, ">=": kver >= ver,
+              "==": prefix_equal, "=": prefix_equal, "!=": not prefix_equal}[op]
+        if not ok:
+            return False
+    return True
+
+
+def check_cond(cond, what):
+    if cond and not COND_RE.match(cond):
+        die(f"Invalid kernel condition {cond!r} in {what} (examples: >=6.12.101, <6.13, >=6.1&<6.12)")
+    return cond
+
+
+def split_patch_token(tok):
+    """'[COND:]SRC' -> (cond, src)."""
+    if tok.startswith("https://") or tok.startswith("local:"):
+        return "", tok
+    if ":" not in tok:
+        die(f"Invalid patch '{tok}': use [CONDITION:]https://... or [CONDITION:]local:path")
+    cond, src = tok.split(":", 1)
+    return check_cond(cond, f"patch '{tok}'"), src
+
+
+# --------------------------------------------------------------------------- parsing
 def split_entries(*chunks):
     out = []
     for chunk in chunks:
@@ -60,28 +131,27 @@ def split_entries(*chunks):
 def parse_module(entry):
     if "|" not in entry:
         if "=" not in entry:
-            die(f"Bad module spec {entry!r}: use name|source|ref|subdir|make_args|autoload or name=URL[@ref]")
+            die(f"Bad module spec {entry!r}: use name|source|ref|subdir|make_args|autoload|patches|kernel "
+                f"or name=URL[@ref]")
         name, src = entry.split("=", 1)
         ref = ""
         m = re.match(r"^(.*?)@([A-Za-z0-9._/\-]+)$", src)
         if m and "://" in m.group(1):
             src, ref = m.group(1), m.group(2)
-        fields = [name.strip(), src.strip(), ref, "", "", "yes"]
+        fields = [name.strip(), src.strip(), ref, "", "", "yes", "", ""]
     else:
         fields = [f.strip() for f in entry.split("|")]
-        fields += [""] * (6 - len(fields))
-        fields = fields[:6]
+        fields += [""] * (8 - len(fields))
+        fields = fields[:8]
         if not fields[5]:
             fields[5] = "yes"
-    name, src, ref, subdir, margs, auto = fields
+    name, src, ref, subdir, margs, auto, patches, kcond = fields
     if not NAME_RE.match(name):
         die(f"Invalid module name {name!r}")
     if src.startswith("local:"):
         kind, path = "local", src[len("local:"):].strip().strip("/")
-        if not path or ".." in path.split("/"):
+        if not path or ".." in path.split("/") or not LOCAL_SAFE_RE.match(path):
             die(f"Invalid local path for module {name!r}: {src!r}")
-        if not re.match(r"^[A-Za-z0-9._/\-]+$", path):
-            die(f"Invalid characters in local path for module {name!r}")
         src = path
     elif GIT_RE.match(src) or src.endswith(".git"):
         kind = "git"
@@ -98,11 +168,34 @@ def parse_module(entry):
     if auto.lower() not in ("yes", "no", "true", "false"):
         die(f"autoload for module {name!r} must be yes or no")
     auto = "yes" if auto.lower() in ("yes", "true") else "no"
-    return [name, kind, src, ref, subdir.strip("/"), " ".join(margs.split()), auto]
+
+    toks = []
+    for tok in patches.split():
+        cond, psrc = split_patch_token(tok)
+        if psrc.startswith("local:"):
+            lpath = psrc[len("local:"):].strip("/")
+            if not lpath or ".." in lpath.split("/") or not LOCAL_SAFE_RE.match(lpath):
+                die(f"Invalid local patch path in module {name!r}: {psrc!r}")
+            psrc = "local:" + lpath
+        elif not URL_SAFE_RE.match(psrc):
+            die(f"Invalid patch URL for module {name!r}: only https:// URLs with safe characters are allowed")
+        toks.append((cond + ":" if cond else "") + psrc)
+    check_cond(kcond, f"module {name!r} kernel field")
+    return [name, kind, src, ref, subdir.strip("/"), " ".join(margs.split()), auto, " ".join(toks), kcond]
+
+
+def load_modules(path):
+    mods = []
+    for line in read_file(path).splitlines():
+        if line.strip():
+            f = line.rstrip("\n").split("|")
+            f += [""] * (9 - len(f))
+            mods.append(f[:9])
+    return mods
 
 
 def cmd_modules(args):
-    entries = split_entries(read_file(args.file), args.spec)
+    entries = split_entries(read_files(args.file), args.spec)
     mods, seen = [], set()
     for e in entries:
         m = parse_module(e)
@@ -113,13 +206,13 @@ def cmd_modules(args):
     with open(args.out, "w", encoding="utf-8") as fh:
         for m in mods:
             fh.write("|".join(m) + "\n")
-    print(f"modules: {len(mods)} external module(s): " + ", ".join(m[0] for m in mods) if mods
+    print(("modules: %d external module(s): " % len(mods)) + ", ".join(m[0] for m in mods) if mods
           else "modules: none")
 
 
 def cmd_remove(args):
     pats = []
-    text = (read_file(args.file) + "\n" + (args.spec or ""))
+    text = read_files(args.file) + "\n" + (args.spec or "")
     for line in text.splitlines():
         for tok in re.split(r"[\s,;]+", re.sub(r"(^|\s)#.*$", "", line)):
             if not tok:
@@ -133,19 +226,225 @@ def cmd_remove(args):
     print(f"remove: {len(pats)} pattern(s)" + (": " + ", ".join(pats) if pats else ""))
 
 
+def cmd_cond(args):
+    try:
+        sys.exit(0 if cond_match(args.cond, args.kver) else 1)
+    except ValueError as exc:
+        die(str(exc))
+
+
+# --------------------------------------------------------------------------- fetch patches
+def looks_like_patch(text):
+    return bool(re.search(r"^(diff --git |--- |@{2} )", text, re.M)) and "+++ " in text
+
+
+def cmd_fetch(args):
+    mods = load_modules(os.path.join(args.ext, "modules.list"))
+    pdir = os.path.join(args.ext, "patches")
+    shutil.rmtree(pdir, ignore_errors=True)
+    ws = os.path.realpath(args.workspace)
+    total = 0
+    for name, _k, _s, _r, _sd, _ma, _au, patches, _kc in mods:
+        for idx, tok in enumerate(patches.split(), 1):
+            cond, src = split_patch_token(tok)
+            dest_dir = os.path.join(pdir, name)
+            os.makedirs(dest_dir, exist_ok=True)
+            dest = os.path.join(dest_dir, f"{idx:02d}.patch")
+            if src.startswith("local:"):
+                path = os.path.realpath(os.path.join(ws, src[len("local:"):]))
+                if not path.startswith(ws + os.sep) or not os.path.isfile(path):
+                    die(f"Module {name}: local patch not found in the repository: {src}")
+                with open(path, "rb") as fh:
+                    data = fh.read()
+            else:
+                req = urllib.request.Request(src, headers={"User-Agent": "openwrt-stable-ophub"})
+                try:
+                    with urllib.request.urlopen(req, timeout=60) as resp:  # nosec - https only, validated
+                        data = resp.read(MAX_PATCH_BYTES + 1)
+                except Exception as exc:  # noqa: BLE001
+                    die(f"Module {name}: cannot download patch {src}: {exc}")
+            if len(data) > MAX_PATCH_BYTES:
+                die(f"Module {name}: patch {src} is larger than {MAX_PATCH_BYTES // 1024} KiB")
+            text = data.decode("utf-8", errors="replace")
+            if not looks_like_patch(text):
+                die(f"Module {name}: {src} does not look like a unified diff "
+                    f"(for GitHub use the 'Raw' URL, not the HTML page)")
+            with open(dest, "w", encoding="utf-8", newline="\n") as fh:
+                fh.write(text if text.endswith("\n") else text + "\n")
+            total += 1
+            print(f"fetch: {name}/{idx:02d}.patch  cond={cond or 'always'}  <- {src}")
+    print(f"fetch: {total} patch file(s)")
+
+
+# --------------------------------------------------------------------------- plan (per kernel tree)
+def tree_version(tree):
+    mk = read_file(os.path.join(tree, "Makefile"))
+    vals = {}
+    for key in ("VERSION", "PATCHLEVEL", "SUBLEVEL"):
+        m = re.search(rf"^{key}\s*=\s*(\d+)", mk, re.M)
+        if not m:
+            return None
+        vals[key] = int(m.group(1))
+    return (vals["VERSION"], vals["PATCHLEVEL"], vals["SUBLEVEL"])
+
+
+def plan_for(mods, kver):
+    """Return (plan lines, report lines) for one kernel version."""
+    lines, report = [], []
+    for name, kind, src, ref, subdir, margs, auto, patches, kcond in mods:
+        if not cond_match(kcond, kver):
+            report.append(f"  - {name}: SKIPPED (kernel condition '{kcond}' not met)")
+            continue
+        use, rep = [], []
+        for idx, tok in enumerate(patches.split(), 1):
+            cond, _src = split_patch_token(tok)
+            if cond_match(cond, kver):
+                use.append(f"{idx:02d}.patch")
+                rep.append(f"{idx:02d} applied" + (f" ({cond})" if cond else ""))
+            else:
+                rep.append(f"{idx:02d} skipped ({cond})")
+        lines.append("|".join([name, kind, src, ref, subdir, margs, auto, " ".join(use)]))
+        report.append(f"  - {name}: build" + (f" | patches: {', '.join(rep)}" if rep else ""))
+    return lines, report
+
+
+def cmd_plan(args):
+    mods = load_modules(os.path.join(args.ext, "modules.list"))
+    pdir = os.path.join(args.ext, "plan")
+    shutil.rmtree(pdir, ignore_errors=True)
+    os.makedirs(pdir, exist_ok=True)
+    found = 0
+    for entry in sorted(os.listdir(args.trees)):
+        tree = os.path.join(args.trees, entry)
+        kver = tree_version(tree) if os.path.isdir(tree) else None
+        if not kver:
+            continue
+        found += 1
+        lines, report = plan_for(mods, kver)
+        with open(os.path.join(pdir, entry + ".list"), "w", encoding="utf-8") as fh:
+            fh.write("\n".join(lines) + ("\n" if lines else ""))
+        print("plan: kernel %d.%d.%d (%s)" % (kver[0], kver[1], kver[2], entry))
+        print("\n".join(report))
+    if not found:
+        die(f"No kernel source tree with a readable Makefile found in {args.trees} "
+            f"(was delete_source=true?)")
+
+
+# --------------------------------------------------------------------------- preflight
+def run(cmd, cwd=None, check=True):
+    return subprocess.run(cmd, cwd=cwd, check=check, capture_output=True, text=True)
+
+
+def clone_module(kind, src, ref, dest, workspace):
+    if kind == "local":
+        shutil.copytree(os.path.join(workspace, src), dest)
+        return
+    if ref:
+        res = run(["git", "clone", "--quiet", "--depth=1", "-b", ref, src, dest], check=False)
+        if res.returncode != 0:  # probably a commit SHA
+            shutil.rmtree(dest, ignore_errors=True)
+            run(["git", "clone", "--quiet", src, dest])
+            run(["git", "checkout", "--quiet", ref], cwd=dest)
+    else:
+        run(["git", "clone", "--quiet", "--depth=1", src, dest])
+
+
+def apply_patch(patch_file, workdir):
+    last = ""
+    for level in ("-p1", "-p0"):
+        res = run(["patch", level, "--no-backup-if-mismatch", "-s", "-i", patch_file], cwd=workdir, check=False)
+        if res.returncode == 0:
+            return level, ""
+        last = (res.stdout + res.stderr).strip()
+    return None, last[-600:]
+
+
+def cmd_preflight(args):
+    mods = load_modules(os.path.join(args.ext, "modules.list"))
+    m = re.match(r"^(\d+)\.(\d+)", args.series or "")
+    if not m or not mods:
+        print("preflight: nothing to check")
+        return
+    kver = (int(m.group(1)), int(m.group(2)), 999)  # newest of the series (kernel_auto=true)
+    ws = os.path.realpath(args.workspace)
+    tmp = tempfile.mkdtemp(prefix="preflight-")
+    failures = 0
+    try:
+        for name, kind, src, ref, subdir, margs, auto, patches, kcond in mods:
+            if not cond_match(kcond, kver):
+                print(f"preflight: {name}: skipped for series {args.series} (kernel condition '{kcond}')")
+                continue
+            dest = os.path.join(tmp, name)
+            try:
+                clone_module(kind, src, ref, dest, ws)
+            except subprocess.CalledProcessError as exc:
+                print(f"::error::Module {name}: cannot fetch source ({src} {ref}): "
+                      f"{(exc.stderr or '').strip()[-300:]}")
+                failures += 1
+                continue
+            notes, broken = [], False
+            for idx, tok in enumerate(patches.split(), 1):
+                cond, _s = split_patch_token(tok)
+                if not cond_match(cond, kver):
+                    notes.append(f"patch {idx:02d} not needed for {args.series}")
+                    continue
+                pfile = os.path.abspath(os.path.join(args.ext, "patches", name, f"{idx:02d}.patch"))
+                level, msg = apply_patch(pfile, dest)
+                if level is None:
+                    print(f"::error::Module {name}: patch {idx:02d} (condition '{cond or 'always'}') does not apply "
+                          f"to {src} {ref or '(default branch)'} for kernel series {args.series}:\n{msg}\n"
+                          f"Fix the patch/ref, or restrict it with a kernel condition such as '>=6.12.101:'.")
+                    failures += 1
+                    broken = True
+                    break
+                notes.append(f"patch {idx:02d} applies ({level})")
+            if broken:
+                continue
+            mdir = os.path.join(dest, subdir) if subdir else dest
+            has_mk = any(os.path.isfile(os.path.join(mdir, f)) for f in ("Makefile", "Kbuild", "GNUmakefile"))
+            if not os.path.isdir(mdir) or not has_mk:
+                print(f"::error::Module {name}: no Makefile/Kbuild in '{subdir or '.'}' of the source tree; "
+                      f"check the subdir field.")
+                failures += 1
+                continue
+            print(f"preflight: {name}: OK" + (" | " + "; ".join(notes) if notes else ""))
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    if failures:
+        sys.exit(1)
+
+
+# --------------------------------------------------------------------------- main
 def main():
     ap = argparse.ArgumentParser()
     sub = ap.add_subparsers(dest="cmd", required=True)
     m = sub.add_parser("modules")
-    m.add_argument("--file", default="")
+    m.add_argument("--file", action="append", default=[])
     m.add_argument("--spec", default="")
     m.add_argument("--out", required=True)
     m.set_defaults(fn=cmd_modules)
     r = sub.add_parser("remove")
-    r.add_argument("--file", default="")
+    r.add_argument("--file", action="append", default=[])
     r.add_argument("--spec", default="")
     r.add_argument("--out", required=True)
     r.set_defaults(fn=cmd_remove)
+    c = sub.add_parser("cond")
+    c.add_argument("--cond", required=True)
+    c.add_argument("--kver", required=True)
+    c.set_defaults(fn=cmd_cond)
+    f = sub.add_parser("fetch")
+    f.add_argument("--ext", required=True)
+    f.add_argument("--workspace", required=True)
+    f.set_defaults(fn=cmd_fetch)
+    p = sub.add_parser("plan")
+    p.add_argument("--ext", required=True)
+    p.add_argument("--trees", required=True)
+    p.set_defaults(fn=cmd_plan)
+    pf = sub.add_parser("preflight")
+    pf.add_argument("--ext", required=True)
+    pf.add_argument("--series", default="")
+    pf.add_argument("--workspace", required=True)
+    pf.set_defaults(fn=cmd_preflight)
     args = ap.parse_args()
     args.fn(args)
 

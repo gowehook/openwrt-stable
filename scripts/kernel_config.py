@@ -99,7 +99,7 @@ def apply_to_text(text, items):
 
 
 def cmd_apply(args):
-    items = parse_fragment(read_file(args.file), args.spec)
+    items = parse_fragment(*[read_file(f) for f in args.file], args.spec)
     os.makedirs(args.dst, exist_ok=True)
     files = sorted(glob.glob(os.path.join(args.src, "config-*")))
     if not files:
@@ -117,7 +117,7 @@ def cmd_apply(args):
 
 
 def cmd_verify(args):
-    items = [i for i in parse_fragment(read_file(args.file), args.spec)
+    items = [i for i in parse_fragment(*[read_file(f) for f in args.file], args.spec)
              if i[0] in (None, args.series)]
     cfg = {}
     for line in read_file(args.config).splitlines():
@@ -148,13 +148,13 @@ def main():
     a = sub.add_parser("apply")
     a.add_argument("--src", required=True)
     a.add_argument("--dst", required=True)
-    a.add_argument("--file", default="")
+    a.add_argument("--file", action="append", default=[])
     a.add_argument("--spec", default="")
     a.set_defaults(fn=cmd_apply)
     v = sub.add_parser("verify")
     v.add_argument("--config", required=True)
     v.add_argument("--series", required=True)
-    v.add_argument("--file", default="")
+    v.add_argument("--file", action="append", default=[])
     v.add_argument("--spec", default="")
     v.set_defaults(fn=cmd_verify)
     args = ap.parse_args()
