@@ -31,15 +31,15 @@
 
 # [1] OpenAppFilter (OAF) - modul kernel. Daemon + LuCI-nya ada di sources.txt & packages.txt.
 #     ASUMSI: source modul ada di oaf/src (periksa repo-nya).
-# oaf | https://github.com/destan19/OpenAppFilter.git | master | oaf/src | | yes
+oaf | https://github.com/destan19/OpenAppFilter.git | master | oaf/src | | yes
 
 # [2] AmneziaWG - butuh symlink "kernel" ke pohon source kernel di dalam src/ (token @ksrc=kernel)
 #     dan Makefile milik proyek sendiri (@native). Paket userspace-nya ada di sources.txt & packages.txt.
-# amneziawg | https://github.com/amnezia-vpn/amneziawg-linux-kernel-module.git | | src | @native @ksrc=kernel | yes
+amneziawg | https://github.com/amnezia-vpn/amneziawg-linux-kernel-module.git | | src | @native @ksrc=kernel | yes
 
 # [3] RTL8189FS (Wi-Fi SDIO, HG680P / B860H) - sumber driver + patch cfg80211 untuk kernel >= 6.12.101.
 #     Patch ini mengubah SOURCE DRIVER (bukan kernel); syarat versi dari catatan Armbian, periksa kembali.
-# rtl8189fs | https://github.com/gustiarto/rtl8189fs-armbian.git | 786a5816 | | KCFLAGS=-Wno-error | yes | >=6.12.101:https://raw.githubusercontent.com/Ag2sap/HG680P-WiFi-Fix-Armbian-ARM64-RTL8189FS-Driver-Kernel-6.12-/refs/heads/main/patches/kernel-6.12/0001-cfg80211-set-monitor-channel-signature.patch
+rtl8189fs | https://github.com/gustiarto/rtl8189fs-armbian.git | 786a5816 | | KCFLAGS=-Wno-error | yes | >=6.12.101:https://raw.githubusercontent.com/Ag2sap/HG680P-WiFi-Fix-Armbian-ARM64-RTL8189FS-Driver-Kernel-6.12-/refs/heads/main/patches/kernel-6.12/0001-cfg80211-set-monitor-channel-signature.patch
 #     Alternatif (pohon DKMS, Makefile di root; belum dicek apakah sudah memuat perbaikan cfg80211):
 # rtl8189fs | https://github.com/elsangithub/Driver_rtl8189fs_for_HG680P_Wifion.git | main | | KCFLAGS=-Wno-error | yes
 

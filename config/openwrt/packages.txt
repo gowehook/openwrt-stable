@@ -59,10 +59,16 @@ kmod-wireguard kmod-ppp kmod-pppoe kmod-pppox
 
 # --- [F] Paket pendamping modul kernel eksternal (CONTOH, belum diuji; aktifkan bersama sumbernya) ---
 # OpenAppFilter (butuh `pkg OpenAppFilter ...` di sources.txt):
-# luci-app-oaf
+luci-app-oaf
 # AmneziaWG (butuh `feed amnezia ...` di sources.txt):
-# amneziawg-tools luci-proto-amneziawg kmod-amneziawg
+amneziawg-tools luci-proto-amneziawg kmod-amneziawg
 # Wi-Fi (RTL8189FS dan driver Wi-Fi lain yang memakai cfg80211):
-# wpad-basic-mbedtls iw kmod-cfg80211 wireless-regdb
+wpad-basic-mbedtls iw kmod-cfg80211 wireless-regdb
 # Wi-Fi USB yang muncul sebagai flashdisk dulu (mode switch):
 # usb-modeswitch
+
+luci-app-nlbwmon
+luci-app-sqm
+iperf3
+nano
+htop
