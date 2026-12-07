@@ -67,8 +67,6 @@ wpad-basic-mbedtls iw kmod-cfg80211 wireless-regdb
 # Wi-Fi USB yang muncul sebagai flashdisk dulu (mode switch):
 # usb-modeswitch
 
-luci-app-nlbwmon
-luci-app-sqm
-iperf3
-nano
-htop
+iperf3 nano htop openssh-sftp-server
+luci-app-nlbwmon luci-app-sqm luci-app-banip kmod-tcp-bbr
+-luci-i18n-base-zh-cn -luci-i18n-ddns-zh-cn -luci-i18n-dockerman-zh-cn -luci-i18n-firewall-zh-cn -luci-i18n-frpc-zh-cn -luci-i18n-frps-zh-cn -luci-i18n-package-manager-zh-cn -luci-i18n-ttyd-zh-cn -luci-i18n-upnp-zh-cn -luci-i18n-wol-zh-cn
