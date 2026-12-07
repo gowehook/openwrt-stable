@@ -20,14 +20,33 @@
 #   kernel     opsional: syarat versi kernel agar modul dibangun (selain itu dilewati)
 #
 # Singkatan:  nama=URL[@ref]
-# Panduan lengkap (patch, syarat versi, recipe, checklist): docs/EXTERNAL-MODULES.md
+# Panduan lengkap (patch, syarat versi, contoh, checklist): docs/EXTERNAL-MODULES.md
 #
-# Contoh (GANTI dengan repo yang Anda percaya & sudah dicek kompatibel dengan kernel):
-#   mydriver | https://github.com/USER/mydriver.git | main | src | | yes
-#   mylocal  | local:config/kernel/external/mylocal
-#   newapi   | https://github.com/USER/drv.git | v1.2 | | | yes | >=6.12.101:https://raw.githubusercontent.com/USER/drv/main/fix.patch
-#
-# CATATAN: driver yang bentrok dengan driver bawaan kernel (mis. NIC r8125 vs r8169)
-# perlu blacklist di config/image-files/etc/modprobe.d/ dan/atau hapus modul bawaan
-# lewat config/kernel/modules-remove.txt.
-# =============================================================================
+# -----------------------------------------------------------------------------
+# CONTOH (semua BELUM DIUJI). Hapus tanda "# " di depan satu baris untuk mengaktifkannya.
+# Baca catatannya dulu: tiap modul punya syarat (paket di image, opsi kernel, DTB, versi kernel).
+# Cara aman mencoba: jalankan workflow dengan check_only=true, lalu module_failure=skip.
+# Penjelasan lengkap tiap contoh: docs/EXTERNAL-MODULES.md
+# -----------------------------------------------------------------------------
+
+# [1] OpenAppFilter (OAF) - modul kernel. Daemon + LuCI-nya ada di sources.txt & packages.txt.
+#     ASUMSI: source modul ada di oaf/src (periksa repo-nya).
+# oaf | https://github.com/destan19/OpenAppFilter.git | master | oaf/src | | yes
+
+# [2] AmneziaWG - butuh symlink "kernel" ke pohon source kernel di dalam src/ (token @ksrc=kernel)
+#     dan Makefile milik proyek sendiri (@native). Paket userspace-nya ada di sources.txt & packages.txt.
+# amneziawg | https://github.com/amnezia-vpn/amneziawg-linux-kernel-module.git | | src | @native @ksrc=kernel | yes
+
+# [3] RTL8189FS (Wi-Fi SDIO, HG680P / B860H) - sumber driver + patch cfg80211 untuk kernel >= 6.12.101.
+#     Patch ini mengubah SOURCE DRIVER (bukan kernel); syarat versi dari catatan Armbian, periksa kembali.
+# rtl8189fs | https://github.com/gustiarto/rtl8189fs-armbian.git | 786a5816 | | KCFLAGS=-Wno-error | yes | >=6.12.101:https://raw.githubusercontent.com/Ag2sap/HG680P-WiFi-Fix-Armbian-ARM64-RTL8189FS-Driver-Kernel-6.12-/refs/heads/main/patches/kernel-6.12/0001-cfg80211-set-monitor-channel-signature.patch
+#     Alternatif (pohon DKMS, Makefile di root; belum dicek apakah sudah memuat perbaikan cfg80211):
+# rtl8189fs | https://github.com/elsangithub/Driver_rtl8189fs_for_HG680P_Wifion.git | main | | KCFLAGS=-Wno-error | yes
+
+# [4] Realtek r8125 (NIC 2,5 GbE) - bentrok dengan r8169 bawaan kernel:
+#     hapus/blacklist r8169 (modules-remove.txt, config.fragment, config/image-files/etc/modprobe.d/).
+# r8125 | https://github.com/awesometic/realtek-r8125-dkms.git | master | src | ENABLE_RSS_SUPPORT=y ENABLE_MULTIPLE_TX_QUEUE=y | yes
+
+# [5] Wi-Fi USB Realtek (mis. RTL8811CU/8821CU) - PERIKSA DULU apakah driver bawaan kernel (rtw88)
+#     sudah mendukung chip Anda. Flag platform ARM64 mengikuti Makefile proyek (periksa).
+# rtl8821cu | https://github.com/morrownr/8821cu-20210916.git | main | | CONFIG_PLATFORM_I386_PC=n CONFIG_PLATFORM_ARM64_RPI=y | yes

@@ -47,11 +47,11 @@ inputs:
   kernel_modules_remove:
     description: "Modules to remove (names or globs)"
     default: ""
-  recipes:
-    description: "Recipe names (config/recipes/*.conf), comma separated"
-    default: ""
+  module_failure:
+    description: "stop = a failing external module fails the job; skip = skip that module, report it, keep the kernel"
+    default: "stop"
   use_patches:
-    description: "Apply patches from config/kernel/patches"
+    description: "Apply patches from config/kernel/patches (when any *.patch exists)"
     default: "true"
   github_token:
     description: "Token used to read the kernel source commit hash (API rate limit)"
@@ -104,7 +104,7 @@ runs:
         KERNEL_CONFIG_EXTRA: ${{ inputs.kernel_config_extra }}
         KERNEL_MODULES_EXTRA: ${{ inputs.kernel_modules_extra }}
         KERNEL_MODULES_REMOVE: ${{ inputs.kernel_modules_remove }}
-        RECIPES: ${{ inputs.recipes }}
+        MODULE_FAILURE: ${{ inputs.module_failure }}
         KERNEL_SERIES: ${{ inputs.kernel_version }}
         USE_PATCHES: ${{ inputs.use_patches }}
         KERNEL_PACKAGE: ${{ inputs.kernel_package }}
@@ -139,6 +139,7 @@ runs:
         KERNEL_SIGN: ${{ inputs.kernel_sign }}
         KERNEL_TOOLCHAIN: ${{ inputs.kernel_toolchain }}
         KERNEL_CONFIG_EXTRA: ${{ inputs.kernel_config_extra }}
+        MODULE_FAILURE: ${{ inputs.module_failure }}
         KERNEL_DELETE_SOURCE: ${{ inputs.delete_source }}
         NEED_EXT_BUILD: ${{ steps.prep.outputs.need_ext_build }}
         NEED_POST: ${{ steps.prep.outputs.need_post }}

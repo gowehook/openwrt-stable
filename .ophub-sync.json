@@ -12,7 +12,7 @@
     "openwrt/remake": "c50d88abdca7cb2aac425617d45a6fc60330381a86aee6b92f16a1480f108690",
     "upload/action.yml": "bd28a6f25f1a586e53bb72418898ed99d77a3e2ac32f97111f176cdb26ac8763"
   },
-  "generator_version": 1,
+  "generator_version": 2,
   "openwrt_releases": [
     "v25.12.6",
     "v25.12.5",

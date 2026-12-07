@@ -10,12 +10,12 @@
 #   config     OPHUB compatibility tweaks, compose .config, diy-part2.sh
 #   defconfig  make defconfig + verification of the resolved config
 #   download   make download
-#   collect    copy rootfs.tar.gz / config / manifest into $OUT_DIR
+#   collect    copy <fp>-rootfs.tar.gz / <fp>-config / <fp>-packages.manifest into $OUT_DIR
 #
 # Environment (set by the workflow):
 #   OWRT_DIR OWRT_REPO_URL OWRT_REF OWRT_VERSION OWRT_SERIES_BRANCH OWRT_FEEDS_URL
 #   OWRT_IP USE_CCACHE EXTRA_PACKAGES EXTRA_SOURCES EXTRA_CONFIG UCI_INLINE STRICT_PACKAGES
-#   REPO_SLUG KERNEL_MODE KERNEL_REPO_SLUG OUT_DIR RECIPES
+#   REPO_SLUG KERNEL_MODE KERNEL_REPO_SLUG ROOTFS_FP OUT_DIR
 #==============================================================================
 set -euo pipefail
 
@@ -37,7 +37,6 @@ EXTRA_SOURCES="${EXTRA_SOURCES:-}"
 EXTRA_CONFIG="${EXTRA_CONFIG:-}"
 UCI_INLINE="${UCI_INLINE:-}"
 STRICT_PACKAGES="${STRICT_PACKAGES:-false}"
-RECIPES="${RECIPES:-}"
 REPO_SLUG="${REPO_SLUG:-${GITHUB_REPOSITORY:-}}"
 KERNEL_MODE="${KERNEL_MODE:-compile}"
 KERNEL_REPO_SLUG="${KERNEL_REPO_SLUG:-${REPO_SLUG}}"
@@ -49,20 +48,6 @@ export OWRT_DIR OWRT_VERSION OWRT_REF
 
 log() { echo -e "[ \033[94mINFO\033[0m ] $*"; }
 fail() { echo "::error::$*"; exit 1; }
-
-# Expand the selected recipes (config/recipes/*.conf) into R_SOURCES / R_PACKAGES / R_CONFIG.
-R_SOURCES=""
-R_PACKAGES=""
-R_CONFIG=""
-expand_recipes() {
-    local out="${RUNNER_TEMP:-/tmp}/recipes-openwrt"
-    rm -rf "${out}"
-    python3 "${SCRIPT_DIR}/recipes.py" expand --kind openwrt --names "${RECIPES}" \
-        --dir "${WORKSPACE}/config/recipes" --out "${out}"
-    R_SOURCES="$(cat "${out}/sources.txt" 2>/dev/null || true)"
-    R_PACKAGES="$(cat "${out}/packages.txt" 2>/dev/null || true)"
-    R_CONFIG="$(cat "${out}/config.txt" 2>/dev/null || true)"
-}
 
 stage_clone() {
     log "Cloning ${OWRT_REPO_URL} @ ${OWRT_REF}"
@@ -79,9 +64,8 @@ stage_clone() {
 
 stage_feeds_pre() {
     cd "${OWRT_DIR}"
-    expand_recipes
     python3 "${SCRIPT_DIR}/openwrt_config.py" sources --owrt . \
-        --file "${CFG}/sources.txt" --spec "${R_SOURCES}"$'\n'"${EXTRA_SOURCES}"
+        --file "${CFG}/sources.txt" --spec "${EXTRA_SOURCES}"
     if [[ -f "${CFG}/diy-part1.sh" ]]; then
         log "Running diy-part1.sh"
         bash "${CFG}/diy-part1.sh"
@@ -169,12 +153,11 @@ stage_config() {
     git clone --depth=1 -b "${LUCI_AMLOGIC_BRANCH}" "${LUCI_AMLOGIC_URL}" package/luci-app-amlogic
 
     # --- compose minimal .config -----------------------------------------------------
-    expand_recipes
     local version_arg=()
     [[ "${OWRT_VERSION}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] && version_arg=(--version "${OWRT_VERSION}" --feeds-url "${OWRT_FEEDS_URL}")
     python3 "${SCRIPT_DIR}/openwrt_config.py" compose \
         --seed "${CFG}/seed.config" --packages "${CFG}/packages.txt" \
-        --extra-packages "${R_PACKAGES} ${EXTRA_PACKAGES}" --extra-config "${R_CONFIG}"$'\n'"${EXTRA_CONFIG}" \
+        --extra-packages "${EXTRA_PACKAGES}" --extra-config "${EXTRA_CONFIG}" \
         "${version_arg[@]}" --ccache "${USE_CCACHE}" --ccache-dir '$(TOPDIR)/.ccache' \
         --out .config --requested-out "${RUNNER_TEMP:-/tmp}/requested-packages.txt"
 
@@ -202,18 +185,16 @@ stage_download() {
 stage_collect() {
     cd "${OWRT_DIR}"
     mkdir -p "${OUT_DIR}"
-    local rootfs
+    local rootfs prefix manifest
+    prefix="${ROOTFS_FP:+${ROOTFS_FP}-}"
     rootfs="$(find bin/targets -type f -name '*-generic-rootfs.tar.gz' | head -n 1)"
     [[ -n "${rootfs}" ]] || fail "rootfs.tar.gz was not produced (see build log)."
-    cp -f "${rootfs}" "${OUT_DIR}/"
-    cp -f .config "${OUT_DIR}/config"
-    local manifest
+    # Names carry the fingerprint so a later run with identical inputs can reuse them (rootfs_cache).
+    cp -f "${rootfs}" "${OUT_DIR}/${prefix}rootfs.tar.gz"
+    cp -f .config "${OUT_DIR}/${prefix}config"
     manifest="$(find bin/targets -type f -name '*.manifest' | head -n 1 || true)"
-    [[ -n "${manifest}" ]] && cp -f "${manifest}" "${OUT_DIR}/packages.manifest"
+    [[ -n "${manifest}" ]] && cp -f "${manifest}" "${OUT_DIR}/${prefix}packages.manifest"
     ls -lh "${OUT_DIR}"
-    if [[ -n "${GITHUB_OUTPUT:-}" ]]; then
-        echo "rootfs_file=$(basename "${rootfs}")" >>"${GITHUB_OUTPUT}"
-    fi
 }
 
 case "${1:-}" in

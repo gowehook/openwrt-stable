@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """External kernel module helper (stdlib only).
 
-External module spec (one per line in config/kernel/modules.txt or in a recipe; or ';'
+External module spec (one per line in config/kernel/modules.txt; or ';'
 separated in the `kernel_modules_extra` workflow input):
 
     name | source | ref | subdir | make_args | autoload | patches | kernel
@@ -11,7 +11,8 @@ separated in the `kernel_modules_extra` workflow input):
   ref        optional branch / tag / commit SHA (git sources only)
   subdir     optional sub directory that contains the Makefile (e.g. src)
   make_args  optional extra make arguments, space separated (KEY=value ...)
-             special token  @native  = run the project's own Makefile instead of kbuild
+             special tokens: @native      = run the project's own Makefile instead of kbuild
+                             @ksrc=NAME   = symlink NAME (inside the build dir) -> compiled kernel tree
   autoload   yes (default) | no  -> add the built .ko names to /etc/modules.d in the image
   patches    optional, space separated list of patches for the MODULE source:
                [CONDITION:]https://host/file.patch      or      [CONDITION:]local:path/in/repo.patch
@@ -57,6 +58,22 @@ def die(msg):
 
 def warn(msg):
     print(f"::warning::{msg}")
+
+
+class ModuleError(Exception):
+    """A problem tied to ONE module (so that module_failure=skip can drop just that module)."""
+
+
+def drop_modules(ext, failed, why_by_name):
+    """Rewrite modules.list without the failed modules and record them in failed.txt."""
+    path = os.path.join(ext, "modules.list")
+    keep = [m for m in load_modules(path) if m[0] not in failed]
+    with open(path, "w", encoding="utf-8") as fh:
+        for m in keep:
+            fh.write("|".join(m) + "\n")
+    with open(os.path.join(ext, "failed.txt"), "a", encoding="utf-8") as fh:
+        for n in sorted(failed):
+            fh.write(f"{n}: {why_by_name.get(n, 'gagal')}\n")
 
 
 def read_file(path):
@@ -238,42 +255,56 @@ def looks_like_patch(text):
     return bool(re.search(r"^(diff --git |--- |@{2} )", text, re.M)) and "+++ " in text
 
 
+def fetch_one(name, idx, tok, pdir, ws):
+    cond, src = split_patch_token(tok)
+    dest_dir = os.path.join(pdir, name)
+    os.makedirs(dest_dir, exist_ok=True)
+    dest = os.path.join(dest_dir, f"{idx:02d}.patch")
+    if src.startswith("local:"):
+        path = os.path.realpath(os.path.join(ws, src[len("local:"):]))
+        if not path.startswith(ws + os.sep) or not os.path.isfile(path):
+            raise ModuleError(f"Module {name}: local patch not found in the repository: {src}")
+        with open(path, "rb") as fh:
+            data = fh.read()
+    else:
+        req = urllib.request.Request(src, headers={"User-Agent": "openwrt-stable-ophub"})
+        try:
+            with urllib.request.urlopen(req, timeout=60) as resp:  # nosec - https only, validated
+                data = resp.read(MAX_PATCH_BYTES + 1)
+        except Exception as exc:  # noqa: BLE001
+            raise ModuleError(f"Module {name}: cannot download patch {src}: {exc}")
+    if len(data) > MAX_PATCH_BYTES:
+        raise ModuleError(f"Module {name}: patch {src} is larger than {MAX_PATCH_BYTES // 1024} KiB")
+    text = data.decode("utf-8", errors="replace")
+    if not looks_like_patch(text):
+        raise ModuleError(f"Module {name}: {src} does not look like a unified diff "
+                          f"(for GitHub use the 'Raw' URL, not the HTML page)")
+    with open(dest, "w", encoding="utf-8", newline="\n") as fh:
+        fh.write(text if text.endswith("\n") else text + "\n")
+    print(f"fetch: {name}/{idx:02d}.patch  cond={cond or 'always'}  <- {src}")
+
+
 def cmd_fetch(args):
     mods = load_modules(os.path.join(args.ext, "modules.list"))
     pdir = os.path.join(args.ext, "patches")
     shutil.rmtree(pdir, ignore_errors=True)
     ws = os.path.realpath(args.workspace)
-    total = 0
+    total, failed, why = 0, set(), {}
     for name, _k, _s, _r, _sd, _ma, _au, patches, _kc in mods:
-        for idx, tok in enumerate(patches.split(), 1):
-            cond, src = split_patch_token(tok)
-            dest_dir = os.path.join(pdir, name)
-            os.makedirs(dest_dir, exist_ok=True)
-            dest = os.path.join(dest_dir, f"{idx:02d}.patch")
-            if src.startswith("local:"):
-                path = os.path.realpath(os.path.join(ws, src[len("local:"):]))
-                if not path.startswith(ws + os.sep) or not os.path.isfile(path):
-                    die(f"Module {name}: local patch not found in the repository: {src}")
-                with open(path, "rb") as fh:
-                    data = fh.read()
+        try:
+            for idx, tok in enumerate(patches.split(), 1):
+                fetch_one(name, idx, tok, pdir, ws)
+                total += 1
+        except ModuleError as exc:
+            if args.on_fail == "skip":
+                print(f"::warning::{exc} -> modul DILEWATI (module_failure=skip)")
+                failed.add(name)
+                why[name] = str(exc).split(": ", 1)[-1][:160]
             else:
-                req = urllib.request.Request(src, headers={"User-Agent": "openwrt-stable-ophub"})
-                try:
-                    with urllib.request.urlopen(req, timeout=60) as resp:  # nosec - https only, validated
-                        data = resp.read(MAX_PATCH_BYTES + 1)
-                except Exception as exc:  # noqa: BLE001
-                    die(f"Module {name}: cannot download patch {src}: {exc}")
-            if len(data) > MAX_PATCH_BYTES:
-                die(f"Module {name}: patch {src} is larger than {MAX_PATCH_BYTES // 1024} KiB")
-            text = data.decode("utf-8", errors="replace")
-            if not looks_like_patch(text):
-                die(f"Module {name}: {src} does not look like a unified diff "
-                    f"(for GitHub use the 'Raw' URL, not the HTML page)")
-            with open(dest, "w", encoding="utf-8", newline="\n") as fh:
-                fh.write(text if text.endswith("\n") else text + "\n")
-            total += 1
-            print(f"fetch: {name}/{idx:02d}.patch  cond={cond or 'always'}  <- {src}")
-    print(f"fetch: {total} patch file(s)")
+                die(str(exc))
+    if failed:
+        drop_modules(args.ext, failed, why)
+    print(f"fetch: {total} patch file(s)" + (f", {len(failed)} module(s) skipped" if failed else ""))
 
 
 # --------------------------------------------------------------------------- plan (per kernel tree)
@@ -359,6 +390,39 @@ def apply_patch(patch_file, workdir):
     return None, last[-600:]
 
 
+def preflight_one(args, ws, tmp, kver, mod):
+    name, kind, src, ref, subdir, margs, auto, patches, kcond = mod
+    if not cond_match(kcond, kver):
+        print(f"preflight: {name}: skipped for series {args.series} (kernel condition '{kcond}')")
+        return
+    dest = os.path.join(tmp, name)
+    try:
+        clone_module(kind, src, ref, dest, ws)
+    except subprocess.CalledProcessError as exc:
+        raise ModuleError(f"Module {name}: cannot fetch source ({src} {ref}): "
+                          f"{(exc.stderr or '').strip()[-300:]}")
+    notes = []
+    for idx, tok in enumerate(patches.split(), 1):
+        cond, _s = split_patch_token(tok)
+        if not cond_match(cond, kver):
+            notes.append(f"patch {idx:02d} not needed for {args.series}")
+            continue
+        pfile = os.path.abspath(os.path.join(args.ext, "patches", name, f"{idx:02d}.patch"))
+        level, msg = apply_patch(pfile, dest)
+        if level is None:
+            raise ModuleError(
+                f"Module {name}: patch {idx:02d} (condition '{cond or 'always'}') does not apply to "
+                f"{src} {ref or '(default branch)'} for kernel series {args.series}:\n{msg}\n"
+                f"Fix the patch/ref, or restrict it with a kernel condition such as '>=6.12.101:'.")
+        notes.append(f"patch {idx:02d} applies ({level})")
+    mdir = os.path.join(dest, subdir) if subdir else dest
+    has_mk = any(os.path.isfile(os.path.join(mdir, f)) for f in ("Makefile", "Kbuild", "GNUmakefile"))
+    if not os.path.isdir(mdir) or not has_mk:
+        raise ModuleError(f"Module {name}: no Makefile/Kbuild in '{subdir or '.'}' of the source tree; "
+                          f"check the subdir field.")
+    print(f"preflight: {name}: OK" + (" | " + "; ".join(notes) if notes else ""))
+
+
 def cmd_preflight(args):
     mods = load_modules(os.path.join(args.ext, "modules.list"))
     m = re.match(r"^(\d+)\.(\d+)", args.series or "")
@@ -368,49 +432,24 @@ def cmd_preflight(args):
     kver = (int(m.group(1)), int(m.group(2)), 999)  # newest of the series (kernel_auto=true)
     ws = os.path.realpath(args.workspace)
     tmp = tempfile.mkdtemp(prefix="preflight-")
-    failures = 0
+    failed, why, errors = set(), {}, []
     try:
-        for name, kind, src, ref, subdir, margs, auto, patches, kcond in mods:
-            if not cond_match(kcond, kver):
-                print(f"preflight: {name}: skipped for series {args.series} (kernel condition '{kcond}')")
-                continue
-            dest = os.path.join(tmp, name)
+        for mod in mods:
             try:
-                clone_module(kind, src, ref, dest, ws)
-            except subprocess.CalledProcessError as exc:
-                print(f"::error::Module {name}: cannot fetch source ({src} {ref}): "
-                      f"{(exc.stderr or '').strip()[-300:]}")
-                failures += 1
-                continue
-            notes, broken = [], False
-            for idx, tok in enumerate(patches.split(), 1):
-                cond, _s = split_patch_token(tok)
-                if not cond_match(cond, kver):
-                    notes.append(f"patch {idx:02d} not needed for {args.series}")
-                    continue
-                pfile = os.path.abspath(os.path.join(args.ext, "patches", name, f"{idx:02d}.patch"))
-                level, msg = apply_patch(pfile, dest)
-                if level is None:
-                    print(f"::error::Module {name}: patch {idx:02d} (condition '{cond or 'always'}') does not apply "
-                          f"to {src} {ref or '(default branch)'} for kernel series {args.series}:\n{msg}\n"
-                          f"Fix the patch/ref, or restrict it with a kernel condition such as '>=6.12.101:'.")
-                    failures += 1
-                    broken = True
-                    break
-                notes.append(f"patch {idx:02d} applies ({level})")
-            if broken:
-                continue
-            mdir = os.path.join(dest, subdir) if subdir else dest
-            has_mk = any(os.path.isfile(os.path.join(mdir, f)) for f in ("Makefile", "Kbuild", "GNUmakefile"))
-            if not os.path.isdir(mdir) or not has_mk:
-                print(f"::error::Module {name}: no Makefile/Kbuild in '{subdir or '.'}' of the source tree; "
-                      f"check the subdir field.")
-                failures += 1
-                continue
-            print(f"preflight: {name}: OK" + (" | " + "; ".join(notes) if notes else ""))
+                preflight_one(args, ws, tmp, kver, mod)
+            except ModuleError as exc:
+                if args.on_fail == "skip":
+                    print(f"::warning::{exc} -> modul DILEWATI (module_failure=skip)")
+                    failed.add(mod[0])
+                    why[mod[0]] = str(exc).split(": ", 1)[-1].splitlines()[0][:160]
+                else:
+                    print(f"::error::{exc}")
+                    errors.append(mod[0])
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
-    if failures:
+    if failed:
+        drop_modules(args.ext, failed, why)
+    if errors:
         sys.exit(1)
 
 
@@ -435,6 +474,7 @@ def main():
     f = sub.add_parser("fetch")
     f.add_argument("--ext", required=True)
     f.add_argument("--workspace", required=True)
+    f.add_argument("--on-fail", choices=["stop", "skip"], default="stop")
     f.set_defaults(fn=cmd_fetch)
     p = sub.add_parser("plan")
     p.add_argument("--ext", required=True)
@@ -444,6 +484,7 @@ def main():
     pf.add_argument("--ext", required=True)
     pf.add_argument("--series", default="")
     pf.add_argument("--workspace", required=True)
+    pf.add_argument("--on-fail", choices=["stop", "skip"], default="stop")
     pf.set_defaults(fn=cmd_preflight)
     args = ap.parse_args()
     args.fn(args)

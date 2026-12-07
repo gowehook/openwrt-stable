@@ -212,6 +212,15 @@ def cmd_verify(args):
     if args.strict and (dropped or kept):
         die("strict package mode is enabled and some packages could not be honoured.")
     n_pkg = sum(1 for k, v in cfg.items() if k.startswith("CONFIG_PACKAGE_") and v in ("y", "m"))
+    summary = os.environ.get("GITHUB_STEP_SUMMARY")
+    if summary:
+        with open(summary, "a", encoding="utf-8") as fh:
+            fh.write("### Hasil resolusi paket OpenWrt (make defconfig)\n")
+            fh.write(f"- Total simbol paket aktif (termasuk dependensi): **{n_pkg}**\n")
+            fh.write("- Paket yang Anda minta tetapi **gugur** (salah nama / tidak ada di versi ini / dependensi): "
+                     + (", ".join(f"`{d}`" for d in dropped) if dropped else "tidak ada") + "\n")
+            fh.write("- Paket yang diminta dihapus tetapi **tetap ada** (dibutuhkan paket lain): "
+                     + (", ".join(f"`{k}`" for k in kept) if kept else "tidak ada") + "\n")
     print(f"verify: OK | {n_pkg} package symbols enabled | dropped={len(dropped)} kept={len(kept)}")
     ver = cfg.get("CONFIG_VERSION_NUMBER")
     if ver:

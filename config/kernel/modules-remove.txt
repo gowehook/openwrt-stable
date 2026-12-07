@@ -12,3 +12,9 @@
 #   r8169
 #   kernel/drivers/net/wireless/realtek/*
 # =============================================================================
+
+# Contoh untuk r8125 (lihat modules.txt [4]): hapus driver bawaan yang bentrok.
+# PERINGATAN: jika STB punya NIC lain yang memakai r8169, ia ikut tidak berfungsi.
+# Bila r8169 ternyata built-in (=y) di kernel, modul tidak ada untuk dihapus:
+# ubah dulu menjadi modul lewat config.fragment (CONFIG_R8169=m).
+# r8169

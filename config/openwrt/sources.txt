@@ -10,3 +10,12 @@
 # Setelah menambah sumber, tambahkan nama paketnya di packages.txt atau input
 # `extra_packages` (mis. luci-app-foo).
 # =============================================================================
+#
+# --- CONTOH (belum diuji) -----------------------------------------------------
+# OpenAppFilter: clone ke package/OpenAppFilter (berisi paket oaf, open-app-filter, luci-app-oaf).
+# Pasangan modul kernelnya ada di config/kernel/modules.txt [1].
+# pkg OpenAppFilter https://github.com/destan19/OpenAppFilter.git master
+#
+# AmneziaWG: feed resmi berisi amneziawg-tools, luci-proto-amneziawg, kmod-amneziawg.
+# Periksa URL-nya; pasangan modul kernelnya ada di config/kernel/modules.txt [2].
+# feed amnezia https://github.com/amnezia-vpn/amneziawg-openwrt

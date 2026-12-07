@@ -46,6 +46,32 @@ def ls_remote(pattern):
     return refs
 
 
+def ref_sha(name, kind):
+    """Commit SHA of a tag (peeled) or branch head."""
+    tags_file = os.environ.get("OPENWRT_TAGS_FILE")
+    if tags_file:
+        with open(tags_file, encoding="utf-8") as fh:
+            lines = fh.read().splitlines()
+    else:
+        pat = f"refs/{'tags' if kind == 'tag' else 'heads'}/{name}*"
+        try:
+            lines = subprocess.run(["git", "ls-remote", REPO, pat], check=True, capture_output=True,
+                                   text=True, timeout=120).stdout.splitlines()
+        except Exception as exc:  # noqa: BLE001
+            die(f"git ls-remote failed for {REPO}: {exc}")
+    direct = peeled = ""
+    prefix = "refs/tags/" if kind == "tag" else "refs/heads/"
+    for line in lines:
+        parts = line.split()
+        if len(parts) != 2:
+            continue
+        if parts[1] == prefix + name:
+            direct = parts[0]
+        elif parts[1] == prefix + name + "^{}":
+            peeled = parts[0]
+    return peeled or direct
+
+
 def stable_tags():
     tags = []
     for ref in ls_remote("refs/tags/v*"):
@@ -101,7 +127,7 @@ def resolve(selector, custom):
                 hint = " Available in that series: " + ", ".join("v%d.%d.%d" % t for t in near[-5:])
         die(f"Ref '{sel}' was not found as a tag or branch in {REPO}.{hint}")
 
-    out = {"ref": sel, "ref_type": kind, "repo_url": REPO}
+    out = {"ref": sel, "ref_type": kind, "repo_url": REPO, "sha": ref_sha(sel, kind)}
     m = TAG_RE.match(sel)
     b = BRANCH_RE.match(sel)
     if kind == "tag" and m:

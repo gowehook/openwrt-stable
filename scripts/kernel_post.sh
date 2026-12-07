@@ -7,7 +7,7 @@
 #   4. optional cleanup of the kernel source trees we kept alive for step 1
 #
 # Environment: KERNEL_SIGN, KERNEL_TOOLCHAIN, NEED_EXT_BUILD, NEED_POST, KERNEL_DELETE_SOURCE,
-#   KERNEL_CONFIG_EXTRA, PACKAGED_OUTPUTPATH (set by the OPHUB action), BUILD_ROOT, EXT_ALLOW_FAIL
+#   KERNEL_CONFIG_EXTRA, MODULE_FAILURE, PACKAGED_OUTPUTPATH (set by the OPHUB action), BUILD_ROOT, EXT_ALLOW_FAIL
 #==============================================================================
 set -euo pipefail
 
@@ -45,9 +45,15 @@ else
         docker exec \
             -e KSRC_ROOT="${CPATH}/kernel" -e EXT_DIR="${CPATH}/ext" \
             -e SIGN="${sign}" -e TOOLCHAIN="${KERNEL_TOOLCHAIN:-gcc}" \
-            -e EXT_ALLOW_FAIL="${EXT_ALLOW_FAIL:-false}" \
+            -e EXT_ALLOW_FAIL="$([[ "${MODULE_FAILURE:-stop}" == "skip" ]] && echo true || echo false)" \
             "${CONTAINER}" bash "${CPATH}/ext/kernel_modules_build.sh"
         echo "::endgroup::"
+        if [[ -s "${EXT}/failed.txt" ]]; then
+            echo "::warning::Modul gagal dibangun dan DILEWATI (module_failure=skip): $(tr '\n' ' ' <"${EXT}/failed.txt")"
+            if [[ -n "${GITHUB_STEP_SUMMARY:-}" ]]; then
+                { echo "### Modul kernel yang dilewati"; sed 's/^/- /' "${EXT}/failed.txt"; } >>"${GITHUB_STEP_SUMMARY}"
+            fi
+        fi
     fi
 
     # Verify kernel options requested through the config fragment (best effort, warnings only)
@@ -57,7 +63,7 @@ else
             ver="$(grep -m1 -oE '^# Linux/arm64 [0-9]+\.[0-9]+' "${tree}.config" | awk '{print $3}')"
             [[ -n "${ver}" ]] || continue
             python3 "${SCRIPT_DIR}/kernel_config.py" verify --config "${tree}.config" --series "${ver}" \
-                --file "${WORKSPACE}/config/kernel/config.fragment" --file "${EXT}/recipes/config.fragment" \
+                --file "${WORKSPACE}/config/kernel/config.fragment" \
                 --spec "${KERNEL_CONFIG_EXTRA:-}" || true
         done
     fi

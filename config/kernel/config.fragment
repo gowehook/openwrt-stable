@@ -17,3 +17,8 @@
 #   CONFIG_TCP_CONG_BBR=y
 #   -CONFIG_DEBUG_INFO
 # =============================================================================
+#
+# Contoh yang berkaitan dengan modul eksternal (BELUM DIUJI):
+#   CONFIG_R8169=m          -> r8125: jadikan r8169 modul agar bisa dihapus/blacklist
+#   (AmneziaWG/OAF)         -> butuh fitur netfilter/conntrack/UDP tunnel/crypto aktif; periksa dulu dengan
+#                              zcat /proc/config.gz di STB, tambahkan hanya yang benar-benar kurang.

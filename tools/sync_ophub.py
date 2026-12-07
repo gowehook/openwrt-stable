@@ -16,6 +16,8 @@ WHAT IT DOES
   3. Renders the repository from embedded templates and writes it to --out.
         generated files (always refreshed) : .github/**, scripts/**, docs/**, tools/**
         user-owned files (created only once): config/**, README.md, .gitignore
+                                              (--refresh-readme rewrites README.md only)
+        obsolete files of older versions are removed (user-owned ones only if unmodified)
   4. Records the upstream fingerprint in .ophub-sync.json so the next run can tell you
      exactly which OPHUB parts changed.
 
@@ -42,7 +44,7 @@ import urllib.error
 import urllib.request
 import zipfile
 
-GENERATOR_VERSION = 1
+GENERATOR_VERSION = 2
 LOCK_NAME = ".ophub-sync.json"
 
 REPOS = {
@@ -116,6 +118,15 @@ REQUIRED_ACTION_INPUTS = {
 REQUIRED_GETOPTS = {"remake": "brukapsn", "kernel": "kanmprtcdzfhi"}  # letters that must exist
 
 USER_OWNED_PREFIXES = ("config/", "README.md", ".gitignore")
+
+# Files that older versions of this repository shipped and that no longer exist.
+OBSOLETE_GENERATED = ["scripts/recipes.py"]  # generated => always removed
+# User-owned files are removed ONLY while their content is still exactly what v3 shipped.
+OBSOLETE_USER_HASHED = {
+    "config/recipes/README.md": "1b7789898fb259b7562ce485b42f5eeb5db88dd7797b92d3abc457c81d1ef8d5",
+    "config/recipes/oaf.conf": "567440adc3aa4e96b11c8db07a5fc4a18ebe7e159a12b1be8f0948d58bc45756",
+    "config/recipes/rtl8189fs.conf": "b885f721c5811c7ba32729f066726fda26338669f4ebb2c4e141778c6d298637",
+}
 EXECUTABLE_SUFFIXES = (".sh", ".py")
 
 EMBEDDED_SCRIPTS = {}  # filled by the build tool: fallbacks for init/disk steps
@@ -544,6 +555,9 @@ def build_token_map(v, openwrt_releases):
         "OPHUB_OPENWRT_ACTION": v["action_openwrt"], "OPHUB_ARMBIAN_ACTION": v["action_armbian"],
         "OPHUB_UPLOAD_ACTION": v["action_upload"], "OPHUB_OPENWRT_REPO": v["openwrt_repo"],
         "OPHUB_OPENWRT_ACTION_PATH": v["openwrt_action_path"],
+        "OPHUB_ARMBIAN_REPO": v["action_armbian"].split("@")[0],
+        "OPHUB_UPLOAD_REPO": v["action_upload"].split("@")[0],
+        "KERNEL_VERSIONS_ALL": " ".join(kv),
         "DEFAULT_OPENWRT_KERNEL": v["openwrt_kernel_default"],
         "DEFAULT_KERNEL_USAGE": v["kernel_usage_default"],
         "DEFAULT_KERNEL_SOURCE": v["kernel_source_default"],
@@ -666,7 +680,8 @@ def write_files(out, files, args):
         content = files[rel]
         dest = os.path.join(out, rel)
         exists = os.path.isfile(dest)
-        if exists and is_user_owned(rel) and not args.force_user_files:
+        refresh = getattr(args, "refresh_readme", False) and rel == "README.md"
+        if exists and is_user_owned(rel) and not args.force_user_files and not refresh:
             stats["kept"].append(rel)
             continue
         if exists:
@@ -688,6 +703,34 @@ def write_files(out, files, args):
         if want_exec(rel):
             os.chmod(dest, os.stat(dest).st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
     return stats
+
+
+def cleanup_obsolete(out, args):
+    removed, notes = [], []
+    for rel in OBSOLETE_GENERATED:
+        path = os.path.join(out, rel)
+        if os.path.isfile(path):
+            removed.append(rel)
+            if not (args.dry_run or args.check):
+                os.remove(path)
+    for rel, known in OBSOLETE_USER_HASHED.items():
+        path = os.path.join(out, rel)
+        if not os.path.isfile(path):
+            continue
+        with open(path, "rb") as fh:
+            digest = hashlib.sha256(fh.read()).hexdigest()
+        if digest == known:
+            removed.append(rel)
+            if not (args.dry_run or args.check):
+                os.remove(path)
+        else:
+            notes.append(rel)
+    if not (args.dry_run or args.check):
+        for d in ("config/recipes",):
+            full = os.path.join(out, d)
+            if os.path.isdir(full) and not os.listdir(full):
+                os.rmdir(full)
+    return removed, notes
 
 
 def make_zip(out_dir, zip_path, prefix):
@@ -778,6 +821,8 @@ def main(argv=None):
     ap.add_argument("--check", action="store_true", help="like --dry-run but exit 1 when files differ")
     ap.add_argument("--force-user-files", action="store_true",
                     help="also overwrite user-owned files (config/**, README.md)")
+    ap.add_argument("--refresh-readme", action="store_true",
+                    help="overwrite README.md only (other user-owned files stay untouched)")
     ap.add_argument("--force", action="store_true", help="continue despite compatibility problems")
     ap.add_argument("--zip", metavar="FILE", help="also write a reproducible zip of the repository")
     ap.add_argument("--version", action="version", version=f"sync_ophub {GENERATOR_VERSION}")
@@ -836,15 +881,21 @@ def main(argv=None):
         print(f"         - {c}")
 
     stats = write_files(out, files, args)
+    removed, keep_notes = cleanup_obsolete(out, args)
+    stats["removed"] = removed
     print(f"created={len(stats['created'])} updated={len(stats['updated'])} "
-          f"unchanged={len(stats['unchanged'])} kept(user)={len(stats['kept'])}")
+          f"unchanged={len(stats['unchanged'])} kept(user)={len(stats['kept'])} removed={len(removed)}")
+    for rel in removed:
+        print(f"  {'would remove' if (args.dry_run or args.check) else 'removed'} (obsolete): {rel}")
+    for rel in keep_notes:
+        warn(f"{rel} is obsolete but you changed it, so it was kept; delete it when you no longer need it")
     for rel in stats["created"] + stats["updated"]:
         tag = "would write" if (args.dry_run or args.check) else "wrote"
         print(f"  {tag}: {rel}")
 
     if args.zip and not (args.dry_run or args.check):
         make_zip(out, os.path.abspath(args.zip), os.path.basename(out.rstrip(os.sep)))
-    if args.check and (stats["created"] or stats["updated"]):
+    if args.check and (stats["created"] or stats["updated"] or stats["removed"]):
         err("repository is out of date; run without --check to refresh")
         return 1
     return 0
@@ -965,11 +1016,11 @@ inputs:
   kernel_modules_remove:
     description: "Modules to remove (names or globs)"
     default: ""
-  recipes:
-    description: "Recipe names (config/recipes/*.conf), comma separated"
-    default: ""
+  module_failure:
+    description: "stop = a failing external module fails the job; skip = skip that module, report it, keep the kernel"
+    default: "stop"
   use_patches:
-    description: "Apply patches from config/kernel/patches"
+    description: "Apply patches from config/kernel/patches (when any *.patch exists)"
     default: "true"
   github_token:
     description: "Token used to read the kernel source commit hash (API rate limit)"
@@ -1022,7 +1073,7 @@ runs:
         KERNEL_CONFIG_EXTRA: ${{ inputs.kernel_config_extra }}
         KERNEL_MODULES_EXTRA: ${{ inputs.kernel_modules_extra }}
         KERNEL_MODULES_REMOVE: ${{ inputs.kernel_modules_remove }}
-        RECIPES: ${{ inputs.recipes }}
+        MODULE_FAILURE: ${{ inputs.module_failure }}
         KERNEL_SERIES: ${{ inputs.kernel_version }}
         USE_PATCHES: ${{ inputs.use_patches }}
         KERNEL_PACKAGE: ${{ inputs.kernel_package }}
@@ -1057,6 +1108,7 @@ runs:
         KERNEL_SIGN: ${{ inputs.kernel_sign }}
         KERNEL_TOOLCHAIN: ${{ inputs.kernel_toolchain }}
         KERNEL_CONFIG_EXTRA: ${{ inputs.kernel_config_extra }}
+        MODULE_FAILURE: ${{ inputs.module_failure }}
         KERNEL_DELETE_SOURCE: ${{ inputs.delete_source }}
         NEED_EXT_BUILD: ${{ steps.prep.outputs.need_ext_build }}
         NEED_POST: ${{ steps.prep.outputs.need_post }}
@@ -1108,39 +1160,83 @@ runs:
         @@SCRIPT_DISK@@
 ''',
     '.github/workflows/build-openwrt-image.yml': r'''#==============================================================================
-# Build OpenWrt (stable release) system images for Amlogic / Rockchip / Allwinner
-# boxes with the OPHUB packaging chain, optionally with a custom-built kernel.
+# Build OpenWrt stable system image  (kernel OPHUB, opsional kernel kustom)
 #
-# prepare -> kernel (matrix, optional) -> rootfs -> package (matrix of board chunks)
-#         -> finalize
+# Kategori input (lihat docs/INPUTS.md):
+#   [DASAR]         apa yang dibuat            [ROOTFS]        isi sistem OpenWrt
+#   [KERNEL]        dari mana kernelnya        [KUSTOM-KERNEL] kustomisasi kernel (hanya compile)
+#   [IMAGE]         pembungkusan image         [LANJUT]        pengaturan lanjutan (biarkan default)
 #
-# Generated by tools/sync_ophub.py from the OPHUB workflows. Persistent
-# customisation lives in config/ (packages, uci-defaults, kernel modules ...).
+# Alur: prepare -> (check-kernel | kernel) + rootfs -> package -> finalize
+# Mode check_only berhenti sebelum compile dan hanya memvalidasi.
+#
+# Dibuat oleh tools/sync_ophub.py dari workflow OPHUB. Kustomisasi permanen: folder config/.
 #==============================================================================
 name: Build OpenWrt stable system image
 
 on:
   workflow_dispatch:
     inputs:
+      #---------------------------------------------------------------- [DASAR]
+      check_only:
+        description: "[DASAR] CEK SAJA (dry-run): validasi input, versi, board, modul/patch & hasil make defconfig, lalu berhenti. Tanpa compile/upload/Release."
+        required: false
+        default: false
+        type: boolean
       openwrt_release:
-        description: "OpenWrt version (latest-stable / old-stable are resolved at run time)"
+        description: "[DASAR] Versi OpenWrt. latest-stable / old-stable dicari otomatis; custom = isi openwrt_custom_ref."
         required: false
         default: "latest-stable"
         type: choice
         options:
           @@OPTIONS_OPENWRT_RELEASE@@
       openwrt_custom_ref:
-        description: "Only for openwrt_release=custom: any tag or branch of openwrt/openwrt (e.g. v23.05.6)"
+        description: "[DASAR] Hanya bila openwrt_release=custom: tag/branch OpenWrt bebas, mis. v23.05.6."
         required: false
         default: ""
         type: string
       openwrt_board:
-        description: "Boards: all | amlogic | rockchip | allwinner | first50 | range0_30 | s905x3,h68k,... (names from docs/boards.txt)"
+        description: "[DASAR] Board: all | amlogic | rockchip | allwinner | first50 | range0_30 | atau nama dipisah koma (s905x3,h68k). Daftar: docs/boards.txt"
         required: false
         default: "all"
         type: string
+      #---------------------------------------------------------------- [ROOTFS]
+      extra_packages:
+        description: "[ROOTFS] Tambah/hapus paket (spasi/koma): luci-app-statistics -ppp. Awalan - = hapus, akhiran :m = hanya build. Melengkapi config/openwrt/packages.txt"
+        required: false
+        default: ""
+        type: string
+      extra_sources:
+        description: "[ROOTFS] Sumber paket pihak ketiga, dipisah ';': 'feed NAMA URL [branch]' atau 'pkg NAMA URL [branch]'. Melengkapi config/openwrt/sources.txt"
+        required: false
+        default: ""
+        type: string
+      extra_config:
+        description: "[ROOTFS] (Lanjut) Baris .config OpenWrt mentah dipisah ';', mis. CONFIG_LUCI_LANG_zh_Hans=y"
+        required: false
+        default: ""
+        type: string
+      uci_defaults_inline:
+        description: "[ROOTFS] Perintah shell sekali jalan saat boot pertama (pisah ; atau \\n). Skrip panjang: config/openwrt/files/etc/uci-defaults/"
+        required: false
+        default: ""
+        type: string
+      openwrt_ip:
+        description: "[ROOTFS] Alamat IP LAN bawaan."
+        required: false
+        default: "192.168.1.1"
+        type: string
+      rootfs_reuse:
+        description: "[ROOTFS] auto = pakai ulang rootfs dari Release rootfs_cache bila semua inputnya identik (hemat 3-5 jam) | rebuild = paksa bangun ulang"
+        required: false
+        default: "auto"
+        type: choice
+        options:
+          - auto
+          - rebuild
+      #---------------------------------------------------------------- [KERNEL]
       kernel_mode:
-        description: "Kernel: compile = build custom kernel now (REQUIRED for kernel_sign / modules / config) | release = kernels from a Release of this repo | ophub = official ophub/kernel (signature stays -ophub)"
+        description: "[KERNEL] compile = bangun kernel sekarang (WAJIB untuk opsi KUSTOM-KERNEL) | release = pakai Release kernel_<usage> repo ini | ophub = kernel resmi ophub/kernel"
         required: false
         default: "compile"
         type: choice
@@ -1149,116 +1245,74 @@ on:
           - release
           - ophub
       openwrt_kernel:
-        description: "Select kernel version"
+        description: "[KERNEL] Seri kernel, mis. 6.12.y_6.18.y. Board yang tidak mendukung seri itu dilewati otomatis."
         required: false
         default: "@@DEFAULT_OPENWRT_KERNEL@@"
         type: choice
         options:
           @@OPTIONS_OPENWRT_KERNEL@@
-      kernel_sign:
-        description: "[compile only] Kernel signature / name, e.g. -myname (needs kernel_mode=compile)"
-        required: false
-        default: "-custom"
-        type: string
       kernel_usage:
-        description: "Kernel tag family (kernel_<usage>); luci-app-amlogic understands stable / flippy / beta"
+        description: "[KERNEL] Keluarga tag kernel (kernel_<usage>). Biarkan stable kecuali Anda tahu perlunya."
         required: false
         default: "@@DEFAULT_KERNEL_USAGE@@"
         type: choice
         options:
           @@OPTIONS_KERNEL_USAGE@@
+      #---------------------------------------------------------------- [KUSTOM-KERNEL] (hanya kernel_mode=compile)
+      kernel_sign:
+        description: "[KUSTOM-KERNEL] Nama/signature kernel, mis. -nama => uname -r 6.12.x-nama"
+        required: false
+        default: "-custom"
+        type: string
       kernel_modules_extra:
-        description: "[compile] Extra external kernel modules: name|git-url|ref|subdir|make-args|autoload|patches|kernel ; separated by ';' (docs/EXTERNAL-MODULES.md)"
+        description: "[KUSTOM-KERNEL] Modul eksternal 'nama|git-url|ref|subdir|make-args|autoload|patches|kernel' dipisah ';'. Panduan: docs/EXTERNAL-MODULES.md"
         required: false
         default: ""
         type: string
       kernel_modules_remove:
-        description: "[compile] Built-in kernel modules to remove: names or globs"
+        description: "[KUSTOM-KERNEL] Modul bawaan yang dihapus (nama atau glob, dipisah spasi/koma)."
         required: false
         default: ""
         type: string
       kernel_config_extra:
-        description: "[compile] Kernel config changes, e.g. CONFIG_FOO=m; -CONFIG_BAR"
+        description: "[KUSTOM-KERNEL] Ubah .config kernel, mis. CONFIG_FOO=m; -CONFIG_BAR"
         required: false
         default: ""
         type: string
-      recipes:
-        description: "Recipe bundles from config/recipes/*.conf, comma separated (e.g. oaf,rtl8189fs); kernel parts need kernel_mode=compile"
+      module_failure:
+        description: "[KUSTOM-KERNEL] stop = satu modul eksternal gagal -> job gagal | skip = modul itu dilewati & dilaporkan, kernel tetap jadi"
         required: false
-        default: ""
-        type: string
-      kernel_publish:
-        description: "[compile] Also publish the kernel to this repo's Release kernel_<usage> (for online kernel update)"
-        required: false
-        default: true
-        type: boolean
-      kernel_repo:
-        description: "[release] owner/repo that hosts the kernel Release (empty = this repository)"
-        required: false
-        default: ""
-        type: string
-      auto_kernel:
-        description: "[release/ophub] Auto use the latest kernel of the selected series"
-        required: false
-        default: true
-        type: boolean
-      extra_packages:
-        description: "Packages to add/remove, e.g. luci-app-statistics collectd -ppp (prefix - removes; :m = build only)"
-        required: false
-        default: ""
-        type: string
-      extra_sources:
-        description: "Third-party sources: 'feed <name> <url> [branch]' or 'pkg <name> <url> [branch]' ; separated by ';'"
-        required: false
-        default: ""
-        type: string
-      extra_config:
-        description: "Raw OpenWrt .config lines separated by ';', e.g. CONFIG_LUCI_LANG_id=y"
-        required: false
-        default: ""
-        type: string
-      uci_defaults_inline:
-        description: "Inline uci-defaults shell commands run once on first boot (use ; or \\n to separate)"
-        required: false
-        default: ""
-        type: string
-      openwrt_ip:
-        description: "Set OpenWrt default IP address."
-        required: false
-        default: "192.168.1.1"
-        type: string
-      openwrt_size:
-        description: "Set the rootfs size in MiB (empty = OPHUB default)"
-        required: false
-        default: ""
-        type: string
-      use_ccache:
-        description: "Auto use ccache."
-        required: false
-        default: true
-        type: boolean
-      openwrt_storage:
-        description: "Select image storage type."
-        required: false
-        default: "save"
+        default: "stop"
         type: choice
         options:
-          - save
-          - temp
+          - stop
+          - skip
+      kernel_publish:
+        description: "[KUSTOM-KERNEL] Unggah kernel ke Release kernel_<usage> repo ini (untuk update kernel online & kernel_mode=release)"
+        required: false
+        default: true
+        type: boolean
+      #---------------------------------------------------------------- [IMAGE]
       builder_name:
-        description: "Set OpenWrt builder signature (shown in the image)."
+        description: "[IMAGE] Nama pembuat pada banner image (huruf, angka, . _ -)."
         required: false
         default: "yourname"
         type: string
+      openwrt_size:
+        description: "[IMAGE] Ukuran rootfs dalam MiB (kosong = default OPHUB)."
+        required: false
+        default: ""
+        type: string
+      #---------------------------------------------------------------- [LANJUT] (hanya kernel_mode=compile)
       kernel_source:
-        description: "[compile] Select the kernel source"
+        description: "[LANJUT] Sumber kernel (pemilik repo linux-X.Y.y). Biarkan default."
         required: false
         default: "@@DEFAULT_KERNEL_SOURCE@@"
         type: choice
         options:
           @@OPTIONS_KERNEL_SOURCE@@
       kernel_toolchain:
-        description: "[compile] Select the compilation toolchain"
+        description: "[LANJUT] Toolchain kompilasi kernel. Biarkan default."
         required: false
         default: "@@DEFAULT_KERNEL_TOOLCHAIN@@"
         type: choice
@@ -1275,13 +1329,16 @@ jobs:
     if: ${{ github.event.repository.owner.id == github.event.sender.id }}
     permissions:
       contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
     outputs:
       ref: ${{ steps.ref.outputs.ref }}
+      sha: ${{ steps.ref.outputs.sha }}
       repo_url: ${{ steps.ref.outputs.repo_url }}
       version: ${{ steps.ref.outputs.version }}
       series_branch: ${{ steps.ref.outputs.series_branch }}
       feeds_url: ${{ steps.ref.outputs.feeds_url }}
-      slug: ${{ steps.ref.outputs.slug }}
       kernel_matrix: ${{ steps.names.outputs.kernel_matrix }}
       kernel_sign: ${{ steps.names.outputs.kernel_sign }}
       kernel_repo_slug: ${{ steps.names.outputs.kernel_repo_slug }}
@@ -1289,6 +1346,9 @@ jobs:
       builder: ${{ steps.names.outputs.builder }}
       board_matrix: ${{ steps.boards.outputs.board_matrix }}
       board_count: ${{ steps.boards.outputs.board_count }}
+      rootfs_fp: ${{ steps.fp.outputs.fp }}
+      rootfs_cached: ${{ steps.lookup.outputs.cached }}
+      ophub_commits: ${{ steps.commits.outputs.commits }}
     steps:
       - name: Checkout
         uses: @@ACTION_CHECKOUT@@
@@ -1308,73 +1368,32 @@ jobs:
           CUSTOM_REF: ${{ inputs.openwrt_custom_ref }}
         run: python3 scripts/resolve_openwrt_ref.py "${SELECTOR}" --custom "${CUSTOM_REF}"
 
-      - name: Check recipes and kernel options against kernel_mode
-        env:
-          KERNEL_MODE: ${{ inputs.kernel_mode }}
-          KERNEL_SIGN: ${{ inputs.kernel_sign }}
-          MODULES_EXTRA: ${{ inputs.kernel_modules_extra }}
-          MODULES_REMOVE: ${{ inputs.kernel_modules_remove }}
-          CONFIG_EXTRA: ${{ inputs.kernel_config_extra }}
-          RECIPES: ${{ inputs.recipes }}
-        run: |
-          python3 scripts/recipes.py check --names "${RECIPES}" --dir config/recipes
-          # These options only take effect when the kernel is compiled in this run.
-          [[ "${KERNEL_MODE}" == "compile" ]] && exit 0
-          ignored=()
-          sign="${KERNEL_SIGN// /}"
-          [[ -n "${sign}" && "${sign}" != "-custom" && "${sign}" != "custom" ]] && ignored+=("kernel_sign")
-          [[ -n "${MODULES_EXTRA//[[:space:]]/}" ]] && ignored+=("kernel_modules_extra")
-          [[ -n "${MODULES_REMOVE//[[:space:]]/}" ]] && ignored+=("kernel_modules_remove")
-          [[ -n "${CONFIG_EXTRA//[[:space:]]/}" ]] && ignored+=("kernel_config_extra")
-          python3 scripts/recipes.py has-kernel --names "${RECIPES}" --dir config/recipes && ignored+=("recipes (kernel parts)")
-          if [[ ${#ignored[@]} -gt 0 ]]; then
-            echo "::error::kernel_mode=${KERNEL_MODE} uses a prebuilt kernel, so these inputs would be IGNORED: ${ignored[*]}. Set kernel_mode=compile to apply them, or clear them."
-            exit 1
-          fi
-
-      - name: Validate inputs and compute names
+      - name: Validate inputs (conflicts, formats, kernel Release)
         id: names
         env:
-          KERNEL_MODE: ${{ inputs.kernel_mode }}
-          KERNELS: ${{ inputs.openwrt_kernel }}
-          KERNEL_SIGN: ${{ inputs.kernel_sign }}
-          KERNEL_REPO: ${{ inputs.kernel_repo }}
-          BUILDER_NAME: ${{ inputs.builder_name }}
-          STORAGE: ${{ inputs.openwrt_storage }}
+          IN_CHECK_ONLY: ${{ inputs.check_only }}
+          IN_OPENWRT_RELEASE: ${{ inputs.openwrt_release }}
+          IN_OPENWRT_CUSTOM_REF: ${{ inputs.openwrt_custom_ref }}
+          IN_OPENWRT_BOARD: ${{ inputs.openwrt_board }}
+          IN_OPENWRT_IP: ${{ inputs.openwrt_ip }}
+          IN_ROOTFS_REUSE: ${{ inputs.rootfs_reuse }}
+          IN_KERNEL_MODE: ${{ inputs.kernel_mode }}
+          IN_OPENWRT_KERNEL: ${{ inputs.openwrt_kernel }}
+          IN_KERNEL_USAGE: ${{ inputs.kernel_usage }}
+          IN_KERNEL_SIGN: ${{ inputs.kernel_sign }}
+          IN_KERNEL_MODULES_EXTRA: ${{ inputs.kernel_modules_extra }}
+          IN_KERNEL_MODULES_REMOVE: ${{ inputs.kernel_modules_remove }}
+          IN_KERNEL_CONFIG_EXTRA: ${{ inputs.kernel_config_extra }}
+          IN_MODULE_FAILURE: ${{ inputs.module_failure }}
+          IN_KERNEL_PUBLISH: ${{ inputs.kernel_publish }}
+          IN_BUILDER_NAME: ${{ inputs.builder_name }}
+          IN_OPENWRT_SIZE: ${{ inputs.openwrt_size }}
+          IN_KERNEL_SOURCE: ${{ inputs.kernel_source }}
+          IN_KERNEL_TOOLCHAIN: ${{ inputs.kernel_toolchain }}
+          DEFAULT_KERNEL_SOURCE: "@@DEFAULT_KERNEL_SOURCE@@"
+          DEFAULT_KERNEL_TOOLCHAIN: "@@DEFAULT_KERNEL_TOOLCHAIN@@"
           SERIES_BRANCH: ${{ steps.ref.outputs.series_branch }}
-        run: |
-          sign="${KERNEL_SIGN// /-}"
-          [[ -n "${sign}" ]] || sign="-custom"
-          [[ "${sign:0:1}" == "-" ]] || sign="-${sign}"
-          [[ "${sign}" =~ ^-[A-Za-z0-9._-]+$ ]] || { echo "::error::Invalid kernel_sign."; exit 1; }
-
-          builder="${BUILDER_NAME// /-}"
-          [[ "${builder}" =~ ^[A-Za-z0-9._-]+$ ]] || { echo "::error::Invalid builder_name."; exit 1; }
-
-          matrix='{"include":[{"kernel_version":"none"}]}'
-          if [[ "${KERNEL_MODE}" == "compile" ]]; then
-            items=""
-            for k in ${KERNELS//_/ }; do
-              [[ "${k}" =~ ^[0-9]+\.[0-9]+\.y$ ]] || { echo "::error::Invalid kernel item ${k}"; exit 1; }
-              items+="{\"kernel_version\":\"${k}\"},"
-            done
-            matrix="{\"include\":[${items%,}]}"
-          fi
-
-          case "${KERNEL_MODE}" in
-            ophub) kernel_repo="ophub/kernel" ;;
-            *) kernel_repo="${KERNEL_REPO:-${GITHUB_REPOSITORY}}" ;;
-          esac
-          [[ "${kernel_repo}" =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]] || { echo "::error::Invalid kernel_repo."; exit 1; }
-
-          build_tag="OpenWrt_openwrt_${SERIES_BRANCH}_${STORAGE}_$(date +%Y.%m)"
-          {
-            echo "kernel_matrix=${matrix}"
-            echo "kernel_sign=${sign}"
-            echo "kernel_repo_slug=${kernel_repo}"
-            echo "build_tag=${build_tag}"
-            echo "builder=${builder}"
-          } >> "${GITHUB_OUTPUT}"
+        run: python3 scripts/check_inputs.py image
 
       - name: Select boards
         id: boards
@@ -1382,16 +1401,78 @@ jobs:
           SPEC: ${{ inputs.openwrt_board }}
           KERNELS: ${{ inputs.openwrt_kernel }}
           MODE: ${{ inputs.kernel_mode }}
-          AUTO: ${{ inputs.auto_kernel }}
         run: |
           python3 scripts/select_boards.py \
             --db .ophub-openwrt/make-openwrt/openwrt-files/common-files/etc/model_database.conf \
-            --spec "${SPEC}" --kernels "${KERNELS}" --mode "${MODE}" --auto "${AUTO}"
+            --spec "${SPEC}" --kernels "${KERNELS}" --mode "${MODE}" --auto true
 
-      - name: Create release(s) once (parallel jobs only add assets)
+      - name: Record OPHUB commits
+        id: commits
+        run: |
+          # shellcheck disable=SC1091
+          source scripts/ophub-upstream.env
+          python3 scripts/ophub_commits.py @@OPHUB_OPENWRT_REPO@@ @@OPHUB_ARMBIAN_REPO@@ @@OPHUB_UPLOAD_REPO@@ \
+            --extra-url "${LUCI_AMLOGIC_URL}@${LUCI_AMLOGIC_BRANCH}"
+
+      - name: Rootfs fingerprint
+        id: fp
         env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
+          OWRT_REF: ${{ steps.ref.outputs.ref }}
+          OWRT_SHA: ${{ steps.ref.outputs.sha }}
+          OWRT_IP: ${{ inputs.openwrt_ip }}
+          REPO_SLUG: ${{ github.repository }}
+          KERNEL_MODE: ${{ inputs.kernel_mode }}
+          EXTRA_PACKAGES: ${{ inputs.extra_packages }}
+          EXTRA_SOURCES: ${{ inputs.extra_sources }}
+          EXTRA_CONFIG: ${{ inputs.extra_config }}
+          UCI_INLINE: ${{ inputs.uci_defaults_inline }}
+        run: python3 scripts/rootfs_cache.py fingerprint --workspace "${GITHUB_WORKSPACE}"
+
+      - name: Look up a reusable rootfs
+        id: lookup
+        env:
+          FP: ${{ steps.fp.outputs.fp }}
+          REUSE: ${{ inputs.rootfs_reuse }}
+        run: |
+          if [[ "${REUSE}" == "rebuild" ]]; then
+            echo "rootfs_reuse=rebuild: skipping the cache lookup"
+            echo "cached=false" >> "${GITHUB_OUTPUT}"
+          else
+            python3 scripts/rootfs_cache.py lookup --fp "${FP}"
+          fi
+
+      - name: Build plan (job summary)
+        env:
+          CHECK_ONLY: ${{ inputs.check_only }}
+          REF: ${{ steps.ref.outputs.ref }}
+          SHA: ${{ steps.ref.outputs.sha }}
+          FP: ${{ steps.fp.outputs.fp }}
+          CACHED: ${{ steps.lookup.outputs.cached }}
+          MODE: ${{ inputs.kernel_mode }}
+          KERNELS: ${{ inputs.openwrt_kernel }}
+          SIGN: ${{ steps.names.outputs.kernel_sign }}
+          BOARDS: ${{ steps.boards.outputs.board_count }}
+        run: |
+          {
+            echo "### Rencana build"
+            [[ "${CHECK_ONLY}" == "true" ]] && echo "> **MODE CEK SAJA** - tidak ada compile, upload, atau Release."
+            echo "- OpenWrt: \`${REF}\` (commit \`${SHA:0:12}\`)"
+            if [[ "${CACHED}" == "true" ]]; then
+              echo "- Rootfs: **dipakai ulang** dari Release \`rootfs_cache\` (sidik jari \`${FP}\`) - build rootfs dilewati"
+            else
+              echo "- Rootfs: **akan dibangun** (sidik jari \`${FP}\`)"
+            fi
+            if [[ "${MODE}" == "compile" ]]; then
+              echo "- Kernel: **dibangun** untuk \`${KERNELS}\`, signature \`${SIGN}\`"
+            else
+              echo "- Kernel: mode \`${MODE}\` (tidak dibangun), seri \`${KERNELS}\`"
+            fi
+            echo "- Board yang akan dibuat: **${BOARDS}**"
+          } >> "${GITHUB_STEP_SUMMARY}"
+
+      - name: Create releases once (parallel jobs only add assets)
+        if: ${{ !inputs.check_only }}
+        env:
           BUILD_TAG: ${{ steps.names.outputs.build_tag }}
           KERNEL_TAG: kernel_${{ inputs.kernel_usage }}
           KERNEL_MODE: ${{ inputs.kernel_mode }}
@@ -1400,6 +1481,9 @@ jobs:
           gh release view "${BUILD_TAG}" >/dev/null 2>&1 ||
             gh release create "${BUILD_TAG}" --title "${BUILD_TAG}" --target "${GITHUB_SHA}" \
               --notes "Build in progress..." || true
+          gh release view rootfs_cache >/dev/null 2>&1 ||
+            gh release create rootfs_cache --title "rootfs_cache" --target "${GITHUB_SHA}" --prerelease \
+              --notes "Cache rootfs OpenWrt (dipakai ulang otomatis oleh workflow). Jangan dihapus manual; hanya 5 build terbaru yang disimpan." || true
           if [[ "${KERNEL_MODE}" == "compile" && "${KERNEL_PUBLISH}" == "true" ]]; then
             gh release view "${KERNEL_TAG}" >/dev/null 2>&1 ||
               gh release create "${KERNEL_TAG}" --title "${KERNEL_TAG}" --target "${GITHUB_SHA}" \
@@ -1407,9 +1491,38 @@ jobs:
           fi
 
   #----------------------------------------------------------------------------
+  check-kernel:
+    needs: prepare
+    if: ${{ inputs.check_only && inputs.kernel_mode == 'compile' }}
+    runs-on: @@RUNS_ON_OPENWRT@@
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.prepare.outputs.kernel_matrix) }}
+    name: check-kernel-${{ matrix.kernel_version }}
+    steps:
+      - name: Checkout
+        uses: @@ACTION_CHECKOUT@@
+
+      - name: Check modules, patches and kernel config (no compile)
+        env:
+          WORKSPACE: ${{ github.workspace }}
+          BUILD_ROOT: ${{ runner.temp }}/kcheck
+          KERNEL_SERIES: ${{ matrix.kernel_version }}
+          KERNEL_MODULES_EXTRA: ${{ inputs.kernel_modules_extra }}
+          KERNEL_MODULES_REMOVE: ${{ inputs.kernel_modules_remove }}
+          KERNEL_CONFIG_EXTRA: ${{ inputs.kernel_config_extra }}
+          MODULE_FAILURE: ${{ inputs.module_failure }}
+          KERNEL_PACKAGE: all
+          DELETE_SOURCE: "true"
+        run: |
+          bash scripts/kernel_prepare.sh
+          { echo "### Cek kernel ${KERNEL_SERIES}: modul, patch & config OK (lihat log untuk detail)";
+            [[ -s "${BUILD_ROOT}/compile-kernel/ext/failed.txt" ]] && sed 's/^/- DILEWATI: /' "${BUILD_ROOT}/compile-kernel/ext/failed.txt"; } >> "${GITHUB_STEP_SUMMARY}" || true
+
+  #----------------------------------------------------------------------------
   kernel:
     needs: prepare
-    if: ${{ inputs.kernel_mode == 'compile' }}
+    if: ${{ !inputs.check_only && inputs.kernel_mode == 'compile' }}
     runs-on: @@RUNS_ON_KERNEL@@
     permissions:
       contents: write
@@ -1437,7 +1550,7 @@ jobs:
           kernel_config_extra: ${{ inputs.kernel_config_extra }}
           kernel_modules_extra: ${{ inputs.kernel_modules_extra }}
           kernel_modules_remove: ${{ inputs.kernel_modules_remove }}
-          recipes: ${{ inputs.recipes }}
+          module_failure: ${{ inputs.module_failure }}
           github_token: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Upload kernel as workflow artifact
@@ -1465,6 +1578,9 @@ jobs:
   #----------------------------------------------------------------------------
   rootfs:
     needs: prepare
+    # check_only: always run the configuration stages (to show what would be built).
+    # normal run: skip everything when an identical rootfs is already in the cache release.
+    if: ${{ inputs.check_only || needs.prepare.outputs.rootfs_cached != 'true' }}
     runs-on: @@RUNS_ON_OPENWRT@@
     timeout-minutes: 360
     permissions:
@@ -1477,17 +1593,19 @@ jobs:
       OWRT_SERIES_BRANCH: ${{ needs.prepare.outputs.series_branch }}
       OWRT_FEEDS_URL: ${{ needs.prepare.outputs.feeds_url }}
       OWRT_IP: ${{ inputs.openwrt_ip }}
-      USE_CCACHE: ${{ inputs.use_ccache }}
+      USE_CCACHE: "true"
       EXTRA_PACKAGES: ${{ inputs.extra_packages }}
       EXTRA_SOURCES: ${{ inputs.extra_sources }}
       EXTRA_CONFIG: ${{ inputs.extra_config }}
       UCI_INLINE: ${{ inputs.uci_defaults_inline }}
-      RECIPES: ${{ inputs.recipes }}
       REPO_SLUG: ${{ github.repository }}
       KERNEL_MODE: ${{ inputs.kernel_mode }}
       KERNEL_REPO_SLUG: ${{ needs.prepare.outputs.kernel_repo_slug }}
+      ROOTFS_FP: ${{ needs.prepare.outputs.rootfs_fp }}
       OUT_DIR: /builder/output
       CCACHE_DIR: /builder/openwrt/.ccache
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
     steps:
       - name: Checkout
         uses: @@ACTION_CHECKOUT@@
@@ -1516,11 +1634,17 @@ jobs:
       - name: Resolve configuration (make defconfig) and verify packages
         run: bash scripts/openwrt-build.sh defconfig
 
+      - name: Check-only mode stops here
+        if: ${{ inputs.check_only }}
+        run: |
+          echo "check_only: konfigurasi OpenWrt valid. Compile dilewati." | tee -a "${GITHUB_STEP_SUMMARY}"
+
       - name: Download package sources
+        if: ${{ !inputs.check_only }}
         run: bash scripts/openwrt-build.sh download
 
       - name: Cache ccache
-        if: ${{ inputs.use_ccache }}
+        if: ${{ !inputs.check_only }}
         uses: @@ACTION_CACHE@@
         with:
           path: /builder/openwrt/.ccache
@@ -1529,7 +1653,7 @@ jobs:
             openwrt-${{ needs.prepare.outputs.ref }}-
 
       - name: Compile the OpenWrt rootfs
-        id: compile
+        if: ${{ !inputs.check_only }}
         run: |
           cd "${OWRT_DIR}"
           echo -e "Compiling with $(nproc) threads"
@@ -1537,24 +1661,16 @@ jobs:
 
           echo -e "ccache statistics:"
           ccache -s 2>/dev/null || true
-          du -sh "$(pwd)/.ccache" 2>/dev/null || echo "No ccache directory found."
 
       - name: Collect rootfs, config and package manifest
+        if: ${{ !inputs.check_only }}
         run: bash scripts/openwrt-build.sh collect
 
-      - name: Upload rootfs as workflow artifact
-        uses: @@ACTION_UPLOAD_ARTIFACT@@
-        with:
-          name: rootfs
-          path: /builder/output/*rootfs.tar.gz
-          retention-days: 2
-          if-no-files-found: error
-
-      - name: Upload OpenWrt rootfs to Release
+      - name: Store the rootfs in the cache Release
         uses: @@OPHUB_UPLOAD_ACTION@@
-        if: ${{ !cancelled() }}
+        if: ${{ !inputs.check_only }}
         with:
-          tag: ${{ needs.prepare.outputs.build_tag }}
+          tag: rootfs_cache
           artifacts: /builder/output/*
           allow_updates: true
           remove_artifacts: false
@@ -1562,10 +1678,14 @@ jobs:
           make_latest: false
           gh_token: ${{ secrets.GITHUB_TOKEN }}
 
+      - name: Keep only the newest rootfs builds in the cache
+        if: ${{ !inputs.check_only }}
+        run: python3 scripts/rootfs_cache.py prune --keep 5
+
   #----------------------------------------------------------------------------
   package:
     needs: [prepare, kernel, rootfs]
-    if: ${{ !cancelled() && needs.prepare.result == 'success' && needs.rootfs.result == 'success' && (needs.kernel.result == 'success' || needs.kernel.result == 'skipped') }}
+    if: ${{ !cancelled() && !inputs.check_only && needs.prepare.result == 'success' && (needs.rootfs.result == 'success' || needs.rootfs.result == 'skipped') && (needs.kernel.result == 'success' || needs.kernel.result == 'skipped') }}
     runs-on: @@RUNS_ON_OPENWRT@@
     permissions:
       contents: write
@@ -1582,11 +1702,16 @@ jobs:
         with:
           kind: openwrt
 
-      - name: Download rootfs
-        uses: @@ACTION_DOWNLOAD_ARTIFACT@@
-        with:
-          name: rootfs
-          path: ${{ github.workspace }}/artifacts/rootfs
+      - name: Download rootfs (from the cache Release)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          FP: ${{ needs.prepare.outputs.rootfs_fp }}
+        run: |
+          mkdir -p artifacts/rootfs
+          gh release download rootfs_cache --pattern "${FP}-rootfs.tar.gz" --dir artifacts/rootfs
+          mv "artifacts/rootfs/${FP}-rootfs.tar.gz" artifacts/rootfs/openwrt-armsr-armv8-generic-rootfs.tar.gz
+          ls -lh artifacts/rootfs
 
       - name: Download custom kernels
         if: ${{ inputs.kernel_mode == 'compile' }}
@@ -1602,7 +1727,6 @@ jobs:
           KERNEL_MODE: ${{ inputs.kernel_mode }}
           KERNEL_USAGE: ${{ inputs.kernel_usage }}
           OPENWRT_KERNEL: ${{ inputs.openwrt_kernel }}
-          AUTO_KERNEL: ${{ inputs.auto_kernel }}
         run: |
           set -euo pipefail
           ACTION_DIR="/home/runner/work/_actions/@@OPHUB_OPENWRT_ACTION_PATH@@"
@@ -1614,7 +1738,7 @@ jobs:
           ln -sfn /builder/openwrt "${ACTION_DIR}/openwrt"
 
           kernel_list="${OPENWRT_KERNEL}"
-          auto="${AUTO_KERNEL}"
+          auto="true"
           overlay="${RUNNER_TEMP}/image-files"
           rm -rf "${overlay}" && mkdir -p "${overlay}"
           [[ -d config/image-files ]] && cp -a config/image-files/. "${overlay}/"
@@ -1689,7 +1813,7 @@ jobs:
   #----------------------------------------------------------------------------
   finalize:
     needs: [prepare, package]
-    if: ${{ !cancelled() && needs.package.result != 'skipped' }}
+    if: ${{ !cancelled() && !inputs.check_only && needs.package.result != 'skipped' }}
     runs-on: @@RUNS_ON_OPENWRT@@
     permissions:
       contents: write
@@ -1700,135 +1824,153 @@ jobs:
           GH_REPO: ${{ github.repository }}
           BUILD_TAG: ${{ needs.prepare.outputs.build_tag }}
           OWRT_REF: ${{ needs.prepare.outputs.ref }}
-          OWRT_VERSION: ${{ needs.prepare.outputs.version }}
+          OWRT_SHA: ${{ needs.prepare.outputs.sha }}
           KERNEL_MODE: ${{ inputs.kernel_mode }}
           KERNEL_SIGN: ${{ needs.prepare.outputs.kernel_sign }}
           KERNELS: ${{ inputs.openwrt_kernel }}
           BOARD_COUNT: ${{ needs.prepare.outputs.board_count }}
           IP: ${{ inputs.openwrt_ip }}
           RESULT: ${{ needs.package.result }}
+          FP: ${{ needs.prepare.outputs.rootfs_fp }}
+          CACHED: ${{ needs.prepare.outputs.rootfs_cached }}
+          COMMITS: ${{ needs.prepare.outputs.ophub_commits }}
         run: |
           sig=""
           [[ "${KERNEL_MODE}" == "compile" ]] && sig="; signature: \`${KERNEL_SIGN}\`"
+          rootfs="dibangun pada run ini"
+          [[ "${CACHED}" == "true" ]] && rootfs="dipakai ulang dari cache"
           cat > notes.md <<EOF
-          ### OpenWrt image information
-          - OpenWrt: \`${OWRT_REF}\` (${OWRT_VERSION}), official stable sources built with the OPHUB packaging chain
-          - Kernel mode: \`${KERNEL_MODE}\`; series: \`${KERNELS}\`${sig}
-          - Boards in this build: ${BOARD_COUNT} (package result: ${RESULT})
-          - Default IP: \`${IP}\`, user: \`root\`, password: \`password\`
-          ### Install to eMMC
-          - Login to OpenWrt -> \`System\` -> \`Amlogic Service\` -> \`Install OpenWrt\`
-          ### Files
-          - \`*.img.gz\`: system images per board; \`*rootfs.tar.gz\`, \`config\`, \`packages.manifest\`: build inputs/outputs
+          ### Informasi image OpenWrt
+          - OpenWrt: \`${OWRT_REF}\` (commit \`${OWRT_SHA:0:12}\`), sumber stable resmi, dipaketkan dengan rantai OPHUB
+          - Rootfs: ${rootfs} (sidik jari \`${FP}\`; config & daftar paket ada di Release \`rootfs_cache\`)
+          - Mode kernel: \`${KERNEL_MODE}\`; seri: \`${KERNELS}\`${sig}
+          - Board pada build ini: ${BOARD_COUNT} (hasil package: ${RESULT})
+          - IP bawaan: \`${IP}\`, user: \`root\`, password: \`password\`
+          - Commit OPHUB yang dipakai: ${COMMITS}
+          ### Pasang ke eMMC
+          - Login OpenWrt -> \`System\` -> \`Amlogic Service\` -> \`Install OpenWrt\`
+          ### Berkas
+          - \`*.img.gz\`: image sistem per board
           EOF
           gh release edit "${BUILD_TAG}" --notes-file notes.md --latest || true
 ''',
     '.github/workflows/compile-kernel.yml': r'''#==============================================================================
-# Compile kernel (custom) - uses the official OPHUB kernel build chain.
-# Generated by tools/sync_ophub.py from the OPHUB workflows. Do not hand-edit
-# the option lists: edit config/kernel/* for persistent customisation instead.
+# Compile kernel (custom)  - rantai build kernel OPHUB + kustomisasi
+#
+# Kategori input (lihat docs/INPUTS.md):
+#   [DASAR]  apa yang dibuat      [KUSTOM-KERNEL] signature, modul, patch, config
+#   [LANJUT] pengaturan lanjutan (biarkan default)
+#
+# Mode check_only berhenti sebelum compile dan hanya memvalidasi modul/patch/config.
+# Dibuat oleh tools/sync_ophub.py dari workflow OPHUB. Kustomisasi permanen: config/kernel/.
 #==============================================================================
 name: Compile kernel (custom)
 
 on:
   workflow_dispatch:
     inputs:
-      kernel_source:
-        description: "Select the kernel source"
+      #---------------------------------------------------------------- [DASAR]
+      check_only:
+        description: "[DASAR] CEK SAJA (dry-run): validasi input, sumber modul, patch & config kernel, lalu berhenti. Tanpa compile/upload/Release."
         required: false
-        default: "@@DEFAULT_KERNEL_SOURCE@@"
-        type: choice
-        options:
-          @@OPTIONS_KERNEL_SOURCE@@
+        default: false
+        type: boolean
       kernel_version:
-        description: "Select kernel version"
+        description: "[DASAR] Seri kernel yang dibangun (all = semua seri, satu job per seri)."
         required: false
         default: "@@DEFAULT_KERNEL_VERSION@@"
         type: choice
         options:
           @@OPTIONS_KERNEL_VERSION@@
-      kernel_sign:
-        description: "Kernel signature / name (suffix of uname -r), e.g. -myname"
-        required: false
-        default: "-custom"
-        type: string
       kernel_usage:
-        description: "Release tag to publish to (kernel_<usage>); luci-app-amlogic looks at stable / flippy / beta"
+        description: "[DASAR] Keluarga tag Release tujuan (kernel_<usage>). Biarkan stable kecuali Anda tahu perlunya."
         required: false
         default: "@@DEFAULT_KERNEL_USAGE@@"
         type: choice
         options:
           @@OPTIONS_KERNEL_USAGE@@
+      upload_release:
+        description: "[DASAR] Unggah hasil ke Release kernel_<usage> repo ini (selain artifact workflow)."
+        required: false
+        default: true
+        type: boolean
+      #---------------------------------------------------------------- [KUSTOM-KERNEL]
+      kernel_sign:
+        description: "[KUSTOM-KERNEL] Nama/signature kernel, mis. -nama => uname -r 6.12.x-nama"
+        required: false
+        default: "-custom"
+        type: string
       kernel_modules_extra:
-        description: "Extra external modules: name|git-url|ref|subdir|make-args|autoload|patches|kernel ; separated by ';' (also config/kernel/modules.txt; see docs/EXTERNAL-MODULES.md)"
+        description: "[KUSTOM-KERNEL] Modul eksternal 'nama|git-url|ref|subdir|make-args|autoload|patches|kernel' dipisah ';'. Panduan: docs/EXTERNAL-MODULES.md"
         required: false
         default: ""
         type: string
       kernel_modules_remove:
-        description: "Built-in modules to remove: names or globs separated by space/comma (also config/kernel/modules-remove.txt)"
+        description: "[KUSTOM-KERNEL] Modul bawaan yang dihapus (nama atau glob, dipisah spasi/koma)."
         required: false
         default: ""
         type: string
       kernel_config_extra:
-        description: "Kernel config changes, e.g. CONFIG_FOO=m; -CONFIG_BAR (also config/kernel/config.fragment)"
+        description: "[KUSTOM-KERNEL] Ubah .config kernel, mis. CONFIG_FOO=m; -CONFIG_BAR"
         required: false
         default: ""
         type: string
-      recipes:
-        description: "Recipe bundles from config/recipes/*.conf, comma separated (kernel parts are used: modules, patches, config)"
+      module_failure:
+        description: "[KUSTOM-KERNEL] stop = satu modul eksternal gagal -> job gagal | skip = modul itu dilewati & dilaporkan, kernel tetap jadi"
         required: false
-        default: ""
-        type: string
-      config_flavor:
-        description: "OPHUB kernel config flavor (stable / rk3588 / rk35xx / h6 ...)"
-        required: false
-        default: "@@DEFAULT_CONFIG_FLAVOR@@"
-        type: string
-      use_patches:
-        description: "Apply patches from config/kernel/patches (if any)"
-        required: false
-        default: true
-        type: boolean
-      kernel_auto:
-        description: "Auto use the latest kernel"
-        required: false
-        default: true
-        type: boolean
-      delete_source:
-        description: "Delete source after compilation"
-        required: false
-        default: true
-        type: boolean
-      kernel_package:
-        description: "Select compile package list"
-        required: false
-        default: "@@DEFAULT_KERNEL_PACKAGE@@"
+        default: "stop"
         type: choice
         options:
-          @@OPTIONS_KERNEL_PACKAGE@@
+          - stop
+          - skip
+      #---------------------------------------------------------------- [LANJUT]
+      kernel_source:
+        description: "[LANJUT] Sumber kernel (pemilik repo linux-X.Y.y)."
+        required: false
+        default: "@@DEFAULT_KERNEL_SOURCE@@"
+        type: choice
+        options:
+          @@OPTIONS_KERNEL_SOURCE@@
       kernel_toolchain:
-        description: "Select the compilation toolchain"
+        description: "[LANJUT] Toolchain kompilasi."
         required: false
         default: "@@DEFAULT_KERNEL_TOOLCHAIN@@"
         type: choice
         options:
           @@OPTIONS_KERNEL_TOOLCHAIN@@
-      ccache_clear:
-        description: "Set whether to clear the cache"
+      kernel_package:
+        description: "[LANJUT] Paket yang dikompilasi (all = lengkap; dtbs = hanya device tree, tanpa modul)."
         required: false
-        default: false
-        type: boolean
+        default: "@@DEFAULT_KERNEL_PACKAGE@@"
+        type: choice
+        options:
+          @@OPTIONS_KERNEL_PACKAGE@@
+      config_flavor:
+        description: "[LANJUT] Flavor config kernel OPHUB (stable / rk3588 / rk35xx / h6 ...)."
+        required: false
+        default: "@@DEFAULT_CONFIG_FLAVOR@@"
+        type: string
       docker_image:
-        description: "Select Armbian docker image"
+        description: "[LANJUT] Image Docker Armbian untuk kompilasi."
         required: false
         default: "@@DEFAULT_DOCKER_IMAGE@@"
         type: choice
         options:
           @@OPTIONS_DOCKER_IMAGE@@
-      upload_release:
-        description: "Publish the kernel to this repository's Releases (tag kernel_<usage>)"
+      kernel_auto:
+        description: "[LANJUT] Pakai sub-versi terbaru dari seri yang dipilih."
         required: false
         default: true
+        type: boolean
+      delete_source:
+        description: "[LANJUT] Hapus source setelah kompilasi (hemat disk). Dimatikan otomatis bila ada modul eksternal."
+        required: false
+        default: true
+        type: boolean
+      ccache_clear:
+        description: "[LANJUT] Kosongkan cache ccache sebelum kompilasi."
+        required: false
+        default: false
         type: boolean
 
 env:
@@ -1838,41 +1980,67 @@ jobs:
   setup:
     runs-on: @@RUNS_ON_OPENWRT@@
     if: ${{ github.event.repository.owner.id == github.event.sender.id }}
+    env:
+      GH_TOKEN: ${{ github.token }}
     outputs:
-      matrix: ${{ steps.set-matrix.outputs.matrix }}
-      sign: ${{ steps.set-matrix.outputs.sign }}
+      matrix: ${{ steps.check.outputs.matrix }}
+      sign: ${{ steps.check.outputs.sign }}
     steps:
       - name: Checkout
         uses: @@ACTION_CHECKOUT@@
 
-      - name: Validate recipes
+      - name: Validate inputs
+        id: check
         env:
-          RECIPES: ${{ inputs.recipes }}
-        run: python3 scripts/recipes.py check --names "${RECIPES}" --dir config/recipes
+          IN_CHECK_ONLY: ${{ inputs.check_only }}
+          IN_KERNEL_VERSION: ${{ inputs.kernel_version }}
+          IN_KERNEL_USAGE: ${{ inputs.kernel_usage }}
+          IN_KERNEL_SIGN: ${{ inputs.kernel_sign }}
+          IN_KERNEL_MODULES_EXTRA: ${{ inputs.kernel_modules_extra }}
+          IN_KERNEL_MODULES_REMOVE: ${{ inputs.kernel_modules_remove }}
+          IN_KERNEL_PACKAGE: ${{ inputs.kernel_package }}
+          ALL_KERNEL_VERSIONS: "@@KERNEL_VERSIONS_ALL@@"
+        run: python3 scripts/check_inputs.py kernel
 
-      - name: Validate inputs and set build matrix
-        id: set-matrix
-        env:
-          KERNEL_VERSION: ${{ inputs.kernel_version }}
-          KERNEL_SIGN: ${{ inputs.kernel_sign }}
+      - name: Record OPHUB commits
         run: |
-          sign="${KERNEL_SIGN// /-}"
-          [[ -n "${sign}" ]] || sign="-custom"
-          [[ "${sign:0:1}" == "-" ]] || sign="-${sign}"
-          if [[ ! "${sign}" =~ ^-[A-Za-z0-9._-]+$ ]]; then
-            echo "::error::kernel_sign may only contain letters, digits, '.', '_' and '-'."
-            exit 1
-          fi
-          if [[ "${KERNEL_VERSION}" == "all" ]]; then
-            MATRIX='@@KERNEL_MATRIX_ALL@@'
-          else
-            MATRIX="{\"include\":[{\"kernel_version\":\"${KERNEL_VERSION}\"}]}"
-          fi
-          echo "matrix=${MATRIX}" >> "${GITHUB_OUTPUT}"
-          echo "sign=${sign}" >> "${GITHUB_OUTPUT}"
+          # shellcheck disable=SC1091
+          source scripts/ophub-upstream.env
+          python3 scripts/ophub_commits.py @@OPHUB_ARMBIAN_REPO@@ @@OPHUB_UPLOAD_REPO@@ \
+            --extra-url "${KCFG_REPO}@${KCFG_BRANCH}"
+
+  check:
+    needs: setup
+    if: ${{ inputs.check_only }}
+    runs-on: @@RUNS_ON_OPENWRT@@
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.setup.outputs.matrix) }}
+    name: check-${{ matrix.kernel_version }}
+    steps:
+      - name: Checkout
+        uses: @@ACTION_CHECKOUT@@
+
+      - name: Check modules, patches and kernel config (no compile)
+        env:
+          WORKSPACE: ${{ github.workspace }}
+          BUILD_ROOT: ${{ runner.temp }}/kcheck
+          KERNEL_SERIES: ${{ matrix.kernel_version }}
+          KERNEL_MODULES_EXTRA: ${{ inputs.kernel_modules_extra }}
+          KERNEL_MODULES_REMOVE: ${{ inputs.kernel_modules_remove }}
+          KERNEL_CONFIG_EXTRA: ${{ inputs.kernel_config_extra }}
+          CONFIG_FLAVOR: ${{ inputs.config_flavor }}
+          MODULE_FAILURE: ${{ inputs.module_failure }}
+          KERNEL_PACKAGE: ${{ inputs.kernel_package }}
+          DELETE_SOURCE: "true"
+        run: |
+          bash scripts/kernel_prepare.sh
+          { echo "### Cek kernel ${KERNEL_SERIES}: modul, patch & config OK (lihat log untuk detail)";
+            [[ -s "${BUILD_ROOT}/compile-kernel/ext/failed.txt" ]] && sed 's/^/- DILEWATI: /' "${BUILD_ROOT}/compile-kernel/ext/failed.txt"; } >> "${GITHUB_STEP_SUMMARY}" || true
 
   build:
     needs: setup
+    if: ${{ !inputs.check_only }}
     runs-on: @@RUNS_ON_KERNEL@@
     permissions:
       contents: write
@@ -1909,8 +2077,7 @@ jobs:
           kernel_config_extra: ${{ inputs.kernel_config_extra }}
           kernel_modules_extra: ${{ inputs.kernel_modules_extra }}
           kernel_modules_remove: ${{ inputs.kernel_modules_remove }}
-          recipes: ${{ inputs.recipes }}
-          use_patches: ${{ inputs.use_patches }}
+          module_failure: ${{ inputs.module_failure }}
           github_token: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Upload kernel as workflow artifact
@@ -1958,189 +2125,92 @@ artifacts/
     'README.md': r'''# OpenWrt Stable × OPHUB Builder
 
 Bangun **image OpenWrt versi stable resmi** (mis. `v25.12.6`, old-stable `v24.10.8`, dst.) untuk STB/board
-Amlogic · Rockchip · Allwinner memakai rantai build **OPHUB**, **tanpa memodifikasi fork OPHUB**.
-Repo ini hanya berisi workflow + skrip + file konfigurasi; semua kode OPHUB dipanggil langsung:
+Amlogic · Rockchip · Allwinner dengan rantai build **OPHUB**, **tanpa memodifikasi fork OPHUB**. Repo ini hanya
+berisi workflow, skrip, dan file konfigurasi; semua kode OPHUB dipanggil langsung:
 
 | Komponen OPHUB | Dipakai sebagai |
 |---|---|
-| `ophub/amlogic-s9xxx-openwrt@main` | packaging rootfs → image per board (`remake`) |
+| `ophub/amlogic-s9xxx-openwrt@main` | packaging rootfs menjadi image per board (`remake`) |
 | `ophub/amlogic-s9xxx-armbian@main` | compile kernel (container Docker Armbian) |
 | `ophub/upload-to-releases@main` | upload ke GitHub Releases |
 | `ophub/luci-app-amlogic` | menu install / update OpenWrt & kernel di STB |
 
-> Repo ini **dihasilkan & disinkronkan** oleh `tools/sync_ophub.py` (lihat bagian *Sinkronisasi*).
-> Kustomisasi Anda taruh di folder `config/` — file di sana tidak pernah ditimpa oleh sinkronisasi.
+Repo ini **dihasilkan dan disinkronkan** oleh `tools/sync_ophub.py`. Kustomisasi Anda taruh di `config/`.
 
----
+## Mulai cepat
 
-## 1. Mulai cepat
-
-1. Buat repo GitHub (publik disarankan — runner ARM & release gratis, dan update online di STB butuh repo publik),
-   upload isi folder ini.
+1. Buat repo GitHub dan upload isi folder ini (publik disarankan: runner lebih kuat dan gratis).
 2. *Settings → Actions → General → Workflow permissions* → **Read and write permissions**.
-3. Tab **Actions** → pilih workflow → **Run workflow** → isi opsi → jalankan.
+3. Tab **Actions** → pilih workflow → **Run workflow**. Untuk percobaan pertama centang **`check_only`**
+   (validasi tanpa compile), lalu jalankan sungguhan dengan satu board (mis. `openwrt_board=s905x3`).
 
-Hasil: image `*.img.gz` per board di **Releases** (`OpenWrt_openwrt_openwrt-25.12_save_YYYY.MM`),
-beserta `rootfs.tar.gz`, `config`, dan `packages.manifest` (daftar paket yang benar-benar masuk).
-Kernel kustom (jika `kernel_publish`) di Release `kernel_stable` / `kernel_flippy` / `kernel_beta`.
+Hasil: image `*.img.gz` di **Releases** (`OpenWrt_openwrt_<seri>_<YYYY.MM>`); kernel kustom di `kernel_<usage>`;
+cache rootfs di `rootfs_cache`.
 
----
+## Dua workflow
 
-## 2. Dua workflow
+- **Build OpenWrt stable system image**: rootfs OpenWrt stable + kernel (kustom / dari Release / resmi OPHUB) →
+  image per board. Rootfs identik dipakai ulang otomatis.
+- **Compile kernel (custom)**: hanya compile kernel OPHUB dengan signature, modul eksternal, penghapusan modul,
+  dan perubahan config kernel.
 
-### A. `Build OpenWrt stable system image` (`build-openwrt-image.yml`)
-`prepare → kernel (opsional) → rootfs → package (per kelompok board) → finalize`
+Setiap input diberi tag kategori `[DASAR] [ROOTFS] [KERNEL] [KUSTOM-KERNEL] [IMAGE] [LANJUT]`; arti, kapan
+berlaku, dan aturan bentrok ada di **`docs/INPUTS.md`**.
 
-| Input | Fungsi |
+## Dokumentasi
+
+| Berkas | Isi |
 |---|---|
-| `openwrt_release` | `latest-stable`, `old-stable` (otomatis dicari dari tag resmi), tag tertentu (`v25.12.6`), branch (`openwrt-25.12`), atau `custom` |
-| `openwrt_custom_ref` | tag/branch bebas bila `custom` (mis. `v23.05.6`) |
-| `openwrt_board` | `all` · `amlogic`/`rockchip`/`allwinner` · `first50` · `range0_30` · atau daftar nama `s905x3,h68k` (lihat `docs/boards.txt`) |
-| `kernel_mode` | `compile` = compile kernel kustom sekarang · `release` = pakai kernel dari Release repo ini · `ophub` = kernel resmi `ophub/kernel` |
-| `openwrt_kernel` | seri kernel, mis. `6.12.y_6.18.y` |
-| `kernel_sign` | **signature/nama kernel**, mis. `-nama` → `uname -r` = `6.12.58-nama` |
-| `kernel_usage` | keluarga tag kernel: `stable` / `flippy` / `beta` |
-| `kernel_modules_extra` | modul kernel **eksternal**: `nama\|git-url\|ref\|subdir\|make-args\|autoload\|patches\|kernel` dipisah `;` (patch + syarat versi: lihat `docs/EXTERNAL-MODULES.md`) |
-| `recipes` | paket fitur dari `config/recipes/*.conf` (modul + patch + paket + sumber), mis. `oaf,rtl8189fs` |
-| `kernel_modules_remove` | modul bawaan kernel yang **dihapus** (nama atau glob) |
-| `kernel_config_extra` | ubah `.config` kernel: `CONFIG_FOO=m; -CONFIG_BAR` |
-| `kernel_publish` | publikasikan kernel ke Release `kernel_<usage>` (untuk update kernel online) |
-| `extra_packages` | tambah/hapus paket: `luci-app-statistics collectd -ppp` |
-| `extra_sources` | feed/repo pihak ketiga: `feed nama url [branch]` · `pkg nama url [branch]` |
-| `extra_config` | baris `.config` OpenWrt mentah, mis. `CONFIG_LUCI_LANG_zh_Hans=y` |
-| `uci_defaults_inline` | perintah shell yang dijalankan sekali saat boot pertama |
-| `openwrt_ip`, `openwrt_size`, `use_ccache`, `openwrt_storage`, `builder_name` | seperti workflow OPHUB asli |
+| `docs/INPUTS.md` | referensi semua input, aturan bentrok, resep run umum |
+| `docs/EXTERNAL-MODULES.md` | modul kernel eksternal, patch + syarat versi, `module_failure`, katalog contoh (OAF, AmneziaWG, RTL8189FS, r8125, Wi-Fi USB Realtek) |
+| `docs/HOW-IT-WORKS.md` | alur job, Release yang dibuat, pakai ulang rootfs, mode cek saja, pencatatan commit OPHUB |
+| `docs/boards.txt` | daftar board dan tag kernelnya (dibuat otomatis) |
 
-### B. `Compile kernel (custom)` (`compile-kernel.yml`)
-Hanya compile kernel. Semua pilihan versi/toolchain/docker image **diambil dari workflow OPHUB**
-(`kernel_source`, `kernel_version`, `kernel_package`, `kernel_toolchain`, `docker_image`, `ccache_clear`…),
-ditambah: `kernel_sign`, `kernel_usage`, `kernel_modules_extra`, `kernel_modules_remove`, `kernel_config_extra`,
-`config_flavor`, `use_patches`, `upload_release`. Hasil: artifact workflow + Release `kernel_<usage>`.
-
----
-
-## 3. Kustomisasi permanen (`config/`)
+## Kustomisasi permanen (`config/`)
 
 ```
 config/
-├─ openwrt/
-│  ├─ seed.config        config minimal (target armsr/armv8 + rootfs tar.gz)
-│  ├─ packages.txt       daftar paket default  (sintaks: pkg · pkg:m · -pkg)
-│  ├─ sources.txt        feed / repo paket pihak ketiga
-│  ├─ diy-part1.sh       hook sebelum feeds update
-│  ├─ diy-part2.sh       hook setelah feeds install, sebelum defconfig
-│  └─ files/             overlay ke rootfs OpenWrt (etc/uci-defaults/* dsb.)
-├─ image-files/          overlay ke image saat packaging (etc/modules.d, modprobe.d, firmware…)
-└─ kernel/
-   ├─ modules.txt        modul kernel eksternal (tambah)
-   ├─ modules-remove.txt modul bawaan kernel yang dihapus
-   ├─ config.fragment    perubahan .config kernel
-   ├─ patches/           patch untuk SOURCE KERNEL (*.patch)
-   └─ external/          source modul eksternal milik sendiri
-config/recipes/          bundel fitur (modul + patch + paket + sumber), aktif via input `recipes`
+├─ openwrt/   seed.config · packages.txt · sources.txt · diy-part1.sh · diy-part2.sh · files/ (uci-defaults, dll.)
+├─ image-files/   overlay ke image saat packaging (etc/modules.d, modprobe.d, firmware ...)
+└─ kernel/        modules.txt · modules-remove.txt · config.fragment · patches/ (patch SOURCE KERNEL) · external/
 ```
 
-**Paket.** Edit `config/openwrt/packages.txt` atau isi input `extra_packages`. `-paket` menghapus paket
-(termasuk paket bawaan OpenWrt), `paket:m` hanya meng-compile. Paket yang tidak ada di versi terpilih dibuang
-`make defconfig` dan **dilaporkan sebagai warning** di log; `luci-app-amlogic` wajib ada (build gagal bila hilang).
+Tentang file config OpenWrt: config snapshot OPHUB tidak dipakai. `scripts/openwrt_config.py` menyusun `.config`
+minimal (target armsr/armv8, rootfs tar.gz, paket pilihan) lalu `make defconfig` melengkapi dependensinya untuk
+versi yang dipilih. Paket yang tidak ada di versi itu dilaporkan sebagai warning (di ringkasan run).
 
-**uci-defaults.** Taruh skrip di `config/openwrt/files/etc/uci-defaults/` (file `*.sample` tidak ikut),
-atau pakai input `uci_defaults_inline`. Dijalankan sekali pada boot pertama.
-
-**Modul kernel eksternal, patch, dan recipe** (untuk pengguna lanjut): baca `docs/EXTERNAL-MODULES.md`.
-Ringkasnya: tiap modul punya kolom `patches` (patch untuk source modul, URL raw atau berkas di repo, dengan syarat
-versi kernel seperti `>=6.12.101:`) dan kolom `kernel` (modul hanya dibangun untuk kernel yang cocok). Patch diuji
-terhadap source modul *sebelum* compile kernel dimulai. Paket userspace TIDAK ditambahkan otomatis: Anda yang
-memutuskannya lewat `extra_packages` / `extra_sources` atau sebuah recipe.
-
-**Modul kernel eksternal.** Dibangun *setelah* kernel OPHUB selesai, dengan toolchain & source tree yang sama,
-lalu dimasukkan ke `modules-<versi>.tar.gz` (`extra/<nama>/`), `depmod` dijalankan ulang, `sha256sums` dan paket
-`.deb` diperbarui. Nama `.ko` otomatis ditulis ke `/etc/modules.d/80-ext-<nama>` di image (kecuali `autoload=no`).
-Karena `remake` mengganti seluruh `/lib/modules` OpenWrt dengan modul kernel OPHUB, **inilah satu-satunya jalur**
-agar modul tambahan benar-benar ikut. Driver yang bentrok dengan bawaan (mis. NIC r8125 vs r8169) → hapus modul
-bawaan lewat `modules-remove.txt` dan/atau blacklist di `config/image-files/etc/modprobe.d/`.
-
----
-
-## 4. Soal file config (make menuconfig)
-
-Config snapshot OPHUB (`openwrt_main`) adalah `.config` penuh untuk snapshot; simbol & nama paketnya berubah antar
-versi. Karena itu repo ini **tidak menyalinnya**. Perubahan minimum yang dibutuhkan ekosistem OPHUB hanyalah:
-
-1. Target **armsr / armv8 / generic**, output `*-generic-rootfs.tar.gz` (EXT4/SquashFS/initramfs dimatikan:
-   kernel & modul memang diganti kernel OPHUB saat packaging).
-2. Paket yang dibutuhkan skrip OPHUB: `luci-app-amlogic` (+ `bash, blkid, block-mount, curl, dosfstools,
-   e2fsprogs, fdisk, jq, losetup, lsblk, parted, perl(+perlbase-*), pv, uuidgen, btrfs-progs, f2fs-tools, xfs-*`).
-3. Penyesuaian sumber (sama seperti `diy-part2.sh` OPHUB): IP default, hash password `password`,
-   baris `DISTRIB_SOURCEREPO/CODE/BRANCH` di `/etc/openwrt_release`, dan `luci-app-amlogic` di `package/`.
-
-`scripts/openwrt_config.py` menyusun `.config` minimal dari `seed.config` + `packages.txt` + input, lalu
-`make defconfig` melengkapi dependensinya untuk versi yang dipilih. Untuk build bertag rilis (`vX.Y.Z`) versi
-dan URL feed resmi ikut ditanam (`CONFIG_VERSION_NUMBER`/`VERSION_REPO`) sehingga `apk`/`opkg` mengarah ke
-repo paket rilis tersebut.
-
----
-
-## 5. Sinkronisasi dengan commit terbaru OPHUB
+## Sinkronisasi dengan commit OPHUB terbaru
 
 ```bash
-# dari root repo ini (otomatis mencari / mengunduh snapshot OPHUB terbaru dari GitHub)
-python3 tools/sync_ophub.py --out .
-
-# atau dari snapshot lokal (folder atau .zip)
-python3 tools/sync_ophub.py --out . --openwrt ../amlogic-s9xxx-openwrt-main.zip \
-                                    --armbian ../amlogic-s9xxx-armbian-main.zip
-
-python3 tools/sync_ophub.py --out . --check      # exit 1 bila repo ketinggalan dari OPHUB
-python3 tools/sync_ophub.py --out . --dry-run    # lihat apa yang akan berubah
+python3 tools/sync_ophub.py --out .                      # ambil OPHUB terbaru dari GitHub, perbarui file generated
+python3 tools/sync_ophub.py --out . --check              # exit 1 bila repo ketinggalan
+python3 tools/sync_ophub.py --out . --dry-run            # lihat apa yang akan berubah
+python3 tools/sync_ophub.py --out . --refresh-readme     # timpa README.md saja (file config tidak disentuh)
 python3 tools/sync_ophub.py --out . --refresh-openwrt-versions   # perbarui dropdown versi OpenWrt
 ```
 
-Skrip hanya memakai **Python 3 standard library**, bersifat **idempoten** (tanpa perubahan upstream = tidak ada
-file yang ditulis), dan:
+Hanya memakai Python 3 standard library dan bersifat idempoten. File **generated** (`.github/**`, `scripts/**`,
+`docs/**`, `tools/**`) selalu diperbarui; file **milik Anda** (`config/**`, `README.md`, `.gitignore`) hanya dibuat
+bila belum ada. Berkas usang dari versi lama dihapus (yang milik Anda hanya jika belum Anda ubah). Skrip memvalidasi
+bahwa input action OPHUB yang dipakai masih ada dan berhenti dengan pesan jelas bila OPHUB berubah tak terduga.
 
-- menyalin opsi/versi/toolchain/docker image, label runner, versi action, serta skrip *init* & *virtual disk*
-  langsung dari workflow OPHUB;
-- membaca konstanta (container, repo config kernel, hash password, URL `luci-app-amlogic`, tag default `stable`,
-  daftar board) dan menulis `scripts/ophub-upstream.env` + `docs/boards.txt`;
-- **memvalidasi** bahwa input action OPHUB yang dipakai repo ini masih ada; bila OPHUB berubah tak terduga,
-  skrip berhenti dengan pesan jelas (bukan menghasilkan workflow rusak);
-- mencatat sidik jari upstream di `.ophub-sync.json` dan menampilkan *apa* yang berubah sejak sinkron terakhir.
+## Batasan penting
 
-File **generated** (`.github/**`, `scripts/**`, `docs/**`, `tools/**`) selalu diperbarui; file **milik pengguna**
-(`config/**`, `README.md`, `.gitignore`) hanya dibuat jika belum ada (`--force-user-files` untuk menimpa).
+- **Kernel kustom hanya untuk board bertag `stable`** (± 156 dari 188 board). Board vendor (`rk3588`, `rk35xx`,
+  `s905x4`, ...) dilewati pada `compile`/`release`; gunakan `kernel_mode=ophub` untuk itu.
+- Compile kernel butuh runner `ubuntu-26.04-arm`. Repo privat: 2 vCPU dan memakai menit paket; repo publik: 4 vCPU.
+- Build OpenWrt dari source ± 1,5–3 jam (repo publik), 4–5 jam atau lebih (repo privat); batas 6 jam per job.
+- Modul eksternal dan contoh di dokumentasi **belum diuji** pada kernel nyata; kode pihak ketiga perlu Anda periksa.
+- Jangan taruh password/token di `config/`: ikut tersimpan di repo dan image.
 
----
-
-## 6. Batasan penting
-
-- **Kernel kustom hanya untuk board bertag `stable`** (± 156 dari 188 board). Board dengan kernel vendor
-  (`rk3588`, `rk35xx`, `s905x4`, …) otomatis dilewati pada mode `compile`/`release`; gunakan `kernel_mode=ophub`
-  untuk board tersebut. Board yang hanya mendukung kernel 6.18 dilewati bila Anda hanya memilih 6.12, dst.
-  Ringkasan yang dilewati muncul di *Job summary*.
-- Compile kernel butuh runner **`ubuntu-26.04-arm`**. Sejak Januari 2026 runner arm64 standar juga tersedia di repo
-  privat, tetapi hanya **2 vCPU** (repo publik: 4 vCPU, gratis tanpa batas) dan memakai kuota menit paket Anda.
-- Waktu build OpenWrt dari source (termasuk toolchain) ± 1,5–3 jam di repo publik (4 vCPU); di repo **privat**
-  (2 vCPU) bisa 4–5 jam atau lebih. Limit GitHub per job 6 jam: compile kernel di runner 2 vCPU berisiko mendekati
-  batas itu, jadi untuk `kernel_mode=compile` repo publik jauh lebih aman (jangan simpan rahasia di `config/`).
-- `kernel_sign`, `kernel_modules_*`, `kernel_config_extra` **hanya berlaku** bila `kernel_mode=compile`. Pada mode
-  `ophub`/`release` kernel sudah jadi (mis. `6.12.x-ophub`), sehingga workflow berhenti dengan error bila opsi itu terisi.
-- OpenWrt 24.10 sudah **EOL** (versi stabil resmi terbaru ada di dropdown `latest-stable`).
-- Modul kernel eksternal ikut sumber pihak ketiga: **periksa kode & lisensinya**; kompatibilitas dengan seri kernel
-  tertentu (mis. 6.18) tidak dijamin.
-- Workflow ini diverifikasi secara statis dan skrip bantunya diuji dengan data tiruan; **belum dijalankan di
-  GitHub Actions sungguhan**. Jalankan dulu dengan 1–2 board (`openwrt_board=s905x3`) untuk uji awal.
-
-## 7. Struktur repo
+## Struktur repo
 
 ```
 .github/workflows/   build-openwrt-image.yml · compile-kernel.yml
 .github/actions/     prepare-runner · kernel-build
-scripts/             resolve_openwrt_ref.py · select_boards.py · openwrt_config.py · openwrt-build.sh · recipes.py
-                     kernel_prepare.sh · kernel_post.sh · kernel_modules_build.sh · kernel_config.py
-                     kernel_ext.py · kernel_repack.py · ophub-upstream.env (generated)
+scripts/             skrip bantu (validasi input, board, rootfs cache, build, kernel, repack ...) + ophub-upstream.env
 config/              kustomisasi Anda
-docs/boards.txt      daftar board (generated)
+docs/                dokumentasi (+ boards.txt otomatis)
 tools/sync_ophub.py  generator / sinkronisasi
 ```
 ''',
@@ -2157,6 +2227,14 @@ sebelum kernel diganti. Cocok untuk:
 
 Beda dengan `config/openwrt/files/` yang masuk saat OpenWrt dikompilasi (rootfs.tar.gz).
 Untuk uci-defaults, pakai `config/openwrt/files/etc/uci-defaults/` (lebih lazim).
+
+## Contoh: blacklist driver bawaan (untuk r8125, lihat docs/EXTERNAL-MODULES.md)
+
+Buat berkas `etc/modprobe.d/blacklist-r8169.conf` di folder ini dengan isi satu baris:
+
+```
+blacklist r8169
+```
 ''',
     'config/kernel/config.fragment': r'''# =============================================================================
 # config.fragment - ubah opsi .config kernel OPHUB (template config-<seri>)
@@ -2177,6 +2255,11 @@ Untuk uci-defaults, pakai `config/openwrt/files/etc/uci-defaults/` (lebih lazim)
 #   CONFIG_TCP_CONG_BBR=y
 #   -CONFIG_DEBUG_INFO
 # =============================================================================
+#
+# Contoh yang berkaitan dengan modul eksternal (BELUM DIUJI):
+#   CONFIG_R8169=m          -> r8125: jadikan r8169 modul agar bisa dihapus/blacklist
+#   (AmneziaWG/OAF)         -> butuh fitur netfilter/conntrack/UDP tunnel/crypto aktif; periksa dulu dengan
+#                              zcat /proc/config.gz di STB, tambahkan hanya yang benar-benar kurang.
 ''',
     'config/kernel/external/README.md': r'''# external
 
@@ -2204,6 +2287,12 @@ Folder harus berisi `Makefile` (atau `Kbuild`) bergaya out-of-tree, mis.
 #   r8169
 #   kernel/drivers/net/wireless/realtek/*
 # =============================================================================
+
+# Contoh untuk r8125 (lihat modules.txt [4]): hapus driver bawaan yang bentrok.
+# PERINGATAN: jika STB punya NIC lain yang memakai r8169, ia ikut tidak berfungsi.
+# Bila r8169 ternyata built-in (=y) di kernel, modul tidak ada untuk dihapus:
+# ubah dulu menjadi modul lewat config.fragment (CONFIG_R8169=m).
+# r8169
 ''',
     'config/kernel/modules.txt': r'''# =============================================================================
 # modules.txt - modul kernel EKSTERNAL (out-of-tree) yang ikut di-compile
@@ -2227,17 +2316,36 @@ Folder harus berisi `Makefile` (atau `Kbuild`) bergaya out-of-tree, mis.
 #   kernel     opsional: syarat versi kernel agar modul dibangun (selain itu dilewati)
 #
 # Singkatan:  nama=URL[@ref]
-# Panduan lengkap (patch, syarat versi, recipe, checklist): docs/EXTERNAL-MODULES.md
+# Panduan lengkap (patch, syarat versi, contoh, checklist): docs/EXTERNAL-MODULES.md
 #
-# Contoh (GANTI dengan repo yang Anda percaya & sudah dicek kompatibel dengan kernel):
-#   mydriver | https://github.com/USER/mydriver.git | main | src | | yes
-#   mylocal  | local:config/kernel/external/mylocal
-#   newapi   | https://github.com/USER/drv.git | v1.2 | | | yes | >=6.12.101:https://raw.githubusercontent.com/USER/drv/main/fix.patch
-#
-# CATATAN: driver yang bentrok dengan driver bawaan kernel (mis. NIC r8125 vs r8169)
-# perlu blacklist di config/image-files/etc/modprobe.d/ dan/atau hapus modul bawaan
-# lewat config/kernel/modules-remove.txt.
-# =============================================================================
+# -----------------------------------------------------------------------------
+# CONTOH (semua BELUM DIUJI). Hapus tanda "# " di depan satu baris untuk mengaktifkannya.
+# Baca catatannya dulu: tiap modul punya syarat (paket di image, opsi kernel, DTB, versi kernel).
+# Cara aman mencoba: jalankan workflow dengan check_only=true, lalu module_failure=skip.
+# Penjelasan lengkap tiap contoh: docs/EXTERNAL-MODULES.md
+# -----------------------------------------------------------------------------
+
+# [1] OpenAppFilter (OAF) - modul kernel. Daemon + LuCI-nya ada di sources.txt & packages.txt.
+#     ASUMSI: source modul ada di oaf/src (periksa repo-nya).
+# oaf | https://github.com/destan19/OpenAppFilter.git | master | oaf/src | | yes
+
+# [2] AmneziaWG - butuh symlink "kernel" ke pohon source kernel di dalam src/ (token @ksrc=kernel)
+#     dan Makefile milik proyek sendiri (@native). Paket userspace-nya ada di sources.txt & packages.txt.
+# amneziawg | https://github.com/amnezia-vpn/amneziawg-linux-kernel-module.git | | src | @native @ksrc=kernel | yes
+
+# [3] RTL8189FS (Wi-Fi SDIO, HG680P / B860H) - sumber driver + patch cfg80211 untuk kernel >= 6.12.101.
+#     Patch ini mengubah SOURCE DRIVER (bukan kernel); syarat versi dari catatan Armbian, periksa kembali.
+# rtl8189fs | https://github.com/gustiarto/rtl8189fs-armbian.git | 786a5816 | | KCFLAGS=-Wno-error | yes | >=6.12.101:https://raw.githubusercontent.com/Ag2sap/HG680P-WiFi-Fix-Armbian-ARM64-RTL8189FS-Driver-Kernel-6.12-/refs/heads/main/patches/kernel-6.12/0001-cfg80211-set-monitor-channel-signature.patch
+#     Alternatif (pohon DKMS, Makefile di root; belum dicek apakah sudah memuat perbaikan cfg80211):
+# rtl8189fs | https://github.com/elsangithub/Driver_rtl8189fs_for_HG680P_Wifion.git | main | | KCFLAGS=-Wno-error | yes
+
+# [4] Realtek r8125 (NIC 2,5 GbE) - bentrok dengan r8169 bawaan kernel:
+#     hapus/blacklist r8169 (modules-remove.txt, config.fragment, config/image-files/etc/modprobe.d/).
+# r8125 | https://github.com/awesometic/realtek-r8125-dkms.git | master | src | ENABLE_RSS_SUPPORT=y ENABLE_MULTIPLE_TX_QUEUE=y | yes
+
+# [5] Wi-Fi USB Realtek (mis. RTL8811CU/8821CU) - PERIKSA DULU apakah driver bawaan kernel (rtw88)
+#     sudah mendukung chip Anda. Flag platform ARM64 mengikuti Makefile proyek (periksa).
+# rtl8821cu | https://github.com/morrownr/8821cu-20210916.git | main | | CONFIG_PLATFORM_I386_PC=n CONFIG_PLATFORM_ARM64_RPI=y | yes
 ''',
     'config/kernel/patches/README.md': r'''# patches
 
@@ -2360,6 +2468,16 @@ kmod-wireguard kmod-ppp kmod-pppoe kmod-pppox
 # dnsmasq-full -dnsmasq
 # -ppp -ppp-mod-pppoe -kmod-ppp -kmod-pppoe -kmod-pppox
 # -luci-app-ddns -ddns-scripts
+
+# --- [F] Paket pendamping modul kernel eksternal (CONTOH, belum diuji; aktifkan bersama sumbernya) ---
+# OpenAppFilter (butuh `pkg OpenAppFilter ...` di sources.txt):
+# luci-app-oaf
+# AmneziaWG (butuh `feed amnezia ...` di sources.txt):
+# amneziawg-tools luci-proto-amneziawg kmod-amneziawg
+# Wi-Fi (RTL8189FS dan driver Wi-Fi lain yang memakai cfg80211):
+# wpad-basic-mbedtls iw kmod-cfg80211 wireless-regdb
+# Wi-Fi USB yang muncul sebagai flashdisk dulu (mode switch):
+# usb-modeswitch
 ''',
     'config/openwrt/seed.config': r'''# =============================================================================
 # seed.config - konfigurasi MINIMAL untuk OpenWrt stable (armsr/armv8)
@@ -2400,85 +2518,17 @@ CONFIG_TARGET_ROOTFS_TARGZ=y
 # Setelah menambah sumber, tambahkan nama paketnya di packages.txt atau input
 # `extra_packages` (mis. luci-app-foo).
 # =============================================================================
+#
+# --- CONTOH (belum diuji) -----------------------------------------------------
+# OpenAppFilter: clone ke package/OpenAppFilter (berisi paket oaf, open-app-filter, luci-app-oaf).
+# Pasangan modul kernelnya ada di config/kernel/modules.txt [1].
+# pkg OpenAppFilter https://github.com/destan19/OpenAppFilter.git master
+#
+# AmneziaWG: feed resmi berisi amneziawg-tools, luci-proto-amneziawg, kmod-amneziawg.
+# Periksa URL-nya; pasangan modul kernelnya ada di config/kernel/modules.txt [2].
+# feed amnezia https://github.com/amnezia-vpn/amneziawg-openwrt
 ''',
-    'config/recipes/README.md': r'''# recipes
-
-Satu recipe = satu berkas `nama.conf` yang menggabungkan SEMUA yang dibutuhkan sebuah fitur
-(modul kernel, patch, sumber/paket OpenWrt, config, catatan). Aktifkan lewat input workflow
-`recipes` (nama dipisah koma, mis. `oaf,rtl8189fs`). Recipe tidak menyembunyikan apa pun:
-setiap bagian memakai sintaks yang SAMA dengan berkas/input biasa, lalu digabung ke jalurnya.
-
-| Bagian | Sintaks sama dengan | Dipakai oleh |
-|---|---|---|
-| `[info]` | teks bebas (baris pertama = judul) | log / job summary |
-| `[modules]` | `config/kernel/modules.txt` | compile kernel |
-| `[module-remove]` | `config/kernel/modules-remove.txt` | compile kernel |
-| `[kernel-config]` | `config/kernel/config.fragment` | compile kernel |
-| `[sources]` | `config/openwrt/sources.txt` | build rootfs OpenWrt |
-| `[packages]` | `config/openwrt/packages.txt` | build rootfs OpenWrt |
-| `[openwrt-config]` | baris `.config` OpenWrt mentah | build rootfs OpenWrt |
-| `[notes]` | teks bebas | log: asumsi & hal yang harus Anda periksa |
-
-Urutan penggabungan: file `config/...` biasa → recipe (urut sesuai input) → input workflow.
-Definisi modul bernama sama yang datang belakangan menimpa yang lebih awal.
-
-Recipe dengan bagian kernel (`modules`, `module-remove`, `kernel-config`) hanya berlaku bila
-`kernel_mode=compile`; pada mode lain workflow berhenti dengan pesan error (agar tidak sia-sia).
-
-Contoh yang disertakan (SEMUA berstatus contoh/eksperimen, periksa sebelum dipakai):
-`rtl8189fs.conf`, `oaf.conf`. Salin salah satunya sebagai titik awal recipe Anda sendiri.
-''',
-    'config/recipes/oaf.conf': r'''[info]
-OpenAppFilter (OAF) - modul kernel + daemon + LuCI - CONTOH, BELUM DIUJI
-
-[sources]
-# Seperti README OAF: repo di-clone ke package/OpenAppFilter. Berisi tiga paket sumber:
-#   oaf (modul kernel / kmod-oaf), open-app-filter (daemon), luci-app-oaf (antarmuka).
-pkg OpenAppFilter https://github.com/destan19/OpenAppFilter.git master
-
-[packages]
-# luci-app-oaf menarik open-app-filter dan kmod-oaf sebagai dependensi (sesuai README OAF).
-luci-app-oaf
-
-[modules]
-# name | source | ref | subdir | make_args | autoload | patches | kernel
-# ASUMSI (periksa): source modul kernel ada di oaf/src dan memakai kbuild (obj-m).
-oaf | https://github.com/destan19/OpenAppFilter.git | master | oaf/src | | yes
-
-[notes]
-Kenapa modul dibangun dua kali: paket kmod-oaf di rootfs dikompilasi untuk kernel bawaan OpenWrt dan folder
-/lib/modules-nya DIBUANG oleh remake (diganti modul kernel OPHUB). Karena itu oaf.ko harus dibangun lagi
-terhadap kernel OPHUB lewat bagian [modules]; paket kmod-oaf hanya memenuhi dependensi apk/opkg.
-Syarat kernel: netfilter + conntrack aktif. Jika modul gagal dimuat, lihat dmesg (unknown symbol) dan
-tambahkan opsi di [kernel-config]. Versi kernel baru bisa butuh patch API: pakai kolom patches dengan syarat versi.
-Lisensi OAF: GPL-2.0; gratis untuk pribadi, perusahaan perlu izin penulis (lihat README repo OAF).
-''',
-    'config/recipes/rtl8189fs.conf': r'''[info]
-RTL8189FS SDIO Wi-Fi (HG680P / B860H, Amlogic S905X) - CONTOH, BELUM DIUJI
-Sumber driver + patch cfg80211 mengikuti alur repo Ag2sap/HG680P-WiFi-Fix-Armbian-ARM64-RTL8189FS-Driver-Kernel-6.12-
-
-[modules]
-# name | source | ref | subdir | make_args | autoload | patches | kernel
-# ref = commit yang dipakai install.sh repo Ag2sap saat patch dibuat (boleh disingkat; periksa kembali).
-# patches = patch untuk SOURCE DRIVER (bukan kernel). Syarat >=6.12.101 mengikuti catatan Armbian
-# (API set_monitor_channel berubah; mainline 6.13, di-backport ke 6.12.y). Tidak dipakai di kernel lebih lama.
-rtl8189fs | https://github.com/gustiarto/rtl8189fs-armbian.git | 786a5816 | | KCFLAGS=-Wno-error | yes | >=6.12.101:https://raw.githubusercontent.com/Ag2sap/HG680P-WiFi-Fix-Armbian-ARM64-RTL8189FS-Driver-Kernel-6.12-/refs/heads/main/patches/kernel-6.12/0001-cfg80211-set-monitor-channel-signature.patch
-# Alternatif: pohon driver DKMS (Makefile di root) - belum dicek apakah sudah memuat perbaikan cfg80211:
-# rtl8189fs | https://github.com/elsangithub/Driver_rtl8189fs_for_HG680P_Wifion.git | main | | KCFLAGS=-Wno-error | yes
-
-[packages]
-# Userspace yang kemungkinan dibutuhkan agar wlan bisa dipakai di OpenWrt (modul cfg80211 sudah ada di kernel OPHUB).
-wpad-basic-mbedtls iw kmod-cfg80211 wireless-regdb
-
-[notes]
-Chip hanya aktif bila DTB board menyalakan SDIO-nya. Cek di STB: cat /sys/bus/sdio/devices/*/device -> 0xf179.
-Bila kosong, modul tetap terpasang tanpa efek (tidak membuat boot/compile gagal), tetapi wlan tidak muncul.
-Build memakai toolchain SAMA dengan kernel, jadi workaround CONFIG_CC_HAS_MIN_FUNCTION_ALIGNMENT milik skrip
-on-device tidak diperlukan; KCFLAGS=-Wno-error mengikuti skrip tersebut (hapus bila tidak perlu).
-Kernel lain selain 6.12 (mis. 6.18) mungkin butuh patch API tambahan: tambahkan patch baru dengan syarat versinya.
-Lisensi driver: GPL-2.0 (periksa repo sumber).
-''',
-    'docs/EXTERNAL-MODULES.md': r'''# Modul kernel eksternal, patch, dan recipe (untuk pengguna lanjut)
+    'docs/EXTERNAL-MODULES.md': r'''# Modul kernel eksternal, patch, dan paket pendamping (pengguna lanjut)
 
 Menambah modul kernel eksternal **bukan** sekadar "tambah modul". Selalu ada tiga lapisan yang
 harus Anda putuskan sendiri; workflow tidak menebak dan tidak menambah paket secara diam-diam.
@@ -2486,22 +2536,21 @@ harus Anda putuskan sendiri; workflow tidak menebak dan tidak menambah paket sec
 | Lapisan | Pertanyaan | Dikendalikan lewat |
 |---|---|---|
 | 1. Modul kernel (`.ko`) | Sumbernya apa? Perlu patch? Untuk versi kernel mana? | `kernel_modules_extra` / `config/kernel/modules.txt` |
-| 2. Kernel itu sendiri | Opsi kernel apa yang harus aktif / mati? | `kernel_config_extra` / `config.fragment` |
-| 3. Isi image OpenWrt | Paket userspace apa yang ikut (daemon, LuCI, wpad, firmware)? Blacklist apa? | `extra_packages`, `extra_sources`, `config/image-files/` |
+| 2. Kernel itu sendiri | Opsi kernel apa yang harus aktif / mati? Modul bawaan mana yang dihapus? | `kernel_config_extra`, `kernel_modules_remove` / `config.fragment`, `modules-remove.txt` |
+| 3. Isi image OpenWrt | Paket userspace apa (daemon, LuCI, wpad, firmware)? Blacklist apa? | `extra_packages`, `extra_sources` / `packages.txt`, `sources.txt`, `config/image-files/` |
 
 Karena `remake` mengganti seluruh `/lib/modules` OpenWrt dengan modul kernel OPHUB, modul eksternal
 HARUS dibangun terhadap kernel OPHUB (lapisan 1). Paket `kmod-*` OpenWrt hanya memenuhi dependensi apk/opkg.
+Itu berarti modul eksternal hanya bekerja pada `kernel_mode=compile`.
 
-## 1. Tiga cara memasukkan modul
+## 1. Cara memasukkan modul
 
-1. **Input workflow** `kernel_modules_extra` (satu baris, modul dipisah `;`) - paling cepat.
-2. **Berkas** `config/kernel/modules.txt` - permanen untuk repo Anda.
-3. **Recipe** `config/recipes/<nama>.conf` + input `recipes=<nama>` - modul + paket + sumber + catatan dalam satu paket.
+- **Permanen**: tulis di `config/kernel/modules.txt` (satu modul per baris).
+- **Sementara / uji coba**: input `kernel_modules_extra` (satu baris, modul dipisah `;`).
+- Tidak perlu menyalin source ke repo bila sumbernya ada di Git (cukup URL). Source milik sendiri boleh
+  ditaruh di `config/kernel/external/<nama>/` dan ditulis `local:config/kernel/external/<nama>`.
 
-Tidak perlu menyalin source ke repo bila sumbernya ada di Git (URL cukup). Source milik sendiri boleh
-ditaruh di `config/kernel/external/<nama>/` dan ditulis `local:config/kernel/external/<nama>`.
-
-## 2. Format satu modul (8 kolom, dipisah `|`, kolom belakang boleh dikosongkan)
+## 2. Format satu modul (8 kolom dipisah `|`, kolom belakang boleh dikosongkan)
 
 ```
 nama | sumber | ref | subdir | make_args | autoload | patches | kernel
@@ -2511,69 +2560,504 @@ nama | sumber | ref | subdir | make_args | autoload | patches | kernel
 |---|---|
 | `nama` | nama proyek (huruf, angka, `. _ -`) |
 | `sumber` | URL git (`https://`, `git://`, `ssh://`) atau `local:path/di/repo` |
-| `ref` | branch / tag / **commit SHA** (boleh disingkat) |
+| `ref` | branch / tag / **commit SHA** (boleh disingkat). Kosong = branch bawaan |
 | `subdir` | folder berisi `Makefile`/`Kbuild` (mis. `src`) |
-| `make_args` | argumen make, mis. `KCFLAGS=-Wno-error`; token `@native` = jalankan Makefile proyek sendiri, bukan kbuild `M=` |
-| `autoload` | `yes` (default) menulis nama `.ko` ke `/etc/modules.d/80-ext-<nama>`; `no` = tidak |
-| `patches` | daftar patch untuk **source modul**, dipisah spasi (lihat bawah) |
+| `make_args` | argumen make, mis. `KCFLAGS=-Wno-error`. Token khusus: `@native` = jalankan Makefile proyek sendiri (bukan kbuild `M=`); `@ksrc=NAMA` = buat symlink `NAMA` di folder modul menuju pohon source kernel yang sudah dikompilasi |
+| `autoload` | `yes` (default): nama `.ko` ditulis ke `/etc/modules.d/80-ext-<nama>`; `no` = tidak |
+| `patches` | patch untuk **source modul** (bukan kernel), dipisah spasi; lihat bagian 3 |
 | `kernel` | syarat versi kernel: modul hanya dibangun bila cocok, selain itu dilewati |
 
 Singkatan: `nama=URL@ref`.
 
 ## 3. Patch untuk source modul
 
-Patch di sini mengubah **source driver**, bukan kernel (untuk patch kernel pakai `config/kernel/patches/`).
-Bentuk: `[SYARAT:]SUMBER` dengan SUMBER = `https://...` (URL *raw*) atau `local:path/di/repo.patch`.
+Bentuk: `[SYARAT:]SUMBER`, SUMBER = `https://...` (URL *raw*) atau `local:path/di/repo.patch`.
 
-- Syarat versi: `>=6.12.101`, `<6.13`, `>=6.1&<6.12` (AND dengan `&`), operator `< <= > >= = == !=`.
+- Syarat versi: `>=6.12.101`, `<6.13`, `>=6.1&<6.12` (AND dengan `&`); operator `< <= > >= = == !=`.
   `=6.12` cocok untuk semua `6.12.x`. Tanpa syarat = selalu dipakai.
-- Satu daftar modul bisa dipakai untuk banyak kernel: patch API baru diberi `>=...`, patch API lama `<...`.
-- Patch diterapkan dengan `patch -p1` (lalu `-p0` bila gagal) di akar source modul, berurutan.
-- **Kode patch tidak bisa ditempel langsung di input workflow**: kolom input GitHub satu baris dan
-  patch sensitif terhadap spasi/tab/baris baru. Gunakan URL raw (GitHub *Raw*, Gist) atau commit berkas
-  `.patch` ke repo lalu tulis `local:`.
-- Sebelum compile kernel (yang berjam-jam), workflow mengunduh patch dan **mencobanya ke source modul**
-  untuk seri kernel yang dipilih. Patch tidak cocok / subdir salah / URL 404 = gagal dalam hitungan menit.
-  Preflight mengasumsikan sub-versi terbaru dari seri itu.
+- Satu daftar modul dipakai untuk banyak kernel: patch API baru diberi `>=...`, patch API lama `<...`.
+- Diterapkan dengan `patch -p1` (lalu `-p0`) di akar source modul, berurutan.
+- **Kode patch tidak bisa ditempel langsung di input workflow**: kolom input GitHub satu baris dan patch
+  sensitif terhadap spasi/tab/baris baru. Pakai URL raw (GitHub *Raw*, Gist) atau commit berkas `.patch`
+  ke repo lalu tulis `local:`.
+- Jangan taruh patch modul di `config/kernel/patches/`: folder itu untuk **source kernel**, dan OPHUB
+  mengabaikan kegagalan patch secara diam-diam.
+- Sebelum compile kernel (berjam-jam), patch diunduh dan **dicoba ke source modul** untuk seri kernel yang
+  dipilih (mengasumsikan sub-versi terbaru). Patch tak cocok / subdir salah / URL 404 = berhenti dalam menit.
+  GNU `patch` menoleransi sedikit pergeseran konteks (*fuzz*), jadi "berhasil" berarti diterapkan, bukan
+  berarti dijamin benar secara fungsi.
 
-Contoh (satu baris di input):
+## 4. Gagal satu modul: `module_failure`
 
-```
-rtl8189fs|https://github.com/gustiarto/rtl8189fs-armbian.git|786a5816||KCFLAGS=-Wno-error|yes|>=6.12.101:https://raw.githubusercontent.com/USER/REPO/main/0001-fix.patch
-```
+- `stop` (default): satu modul gagal (patch tak cocok, build error, vermagic salah) = job gagal.
+- `skip`: modul bermasalah dilewati dan dilaporkan di log + ringkasan; kernel dan modul lain tetap jadi.
+  Cocok untuk mencoba banyak modul sekali jalan, lalu memperbaiki hanya yang gagal.
 
-## 4. Checklist lanjutan (hal yang menjadi tanggung jawab Anda)
+## 5. Cara aman mencoba modul baru
+
+1. Jalankan workflow dengan **`check_only=true`**: sumber modul, patch, subdir, dan config kernel divalidasi
+   dalam hitungan menit (tidak ada compile). Ini *tidak* membuktikan modul akan berhasil dikompilasi.
+2. Jalankan workflow **Compile kernel (custom)** saja, satu seri (mis. `6.12.y`), dengan `module_failure=skip`.
+   Baca log: `plan:` (modul/patch per kernel), `[ OK ] <modul>`, atau `failed.txt`/ringkasan.
+3. Bila hasilnya baik, jalankan **Build OpenWrt stable system image** dengan `kernel_mode=release`
+   (memakai kernel hasil langkah 2 tanpa compile ulang).
+
+## 6. Checklist lanjutan (tanggung jawab Anda)
 
 - **API kernel berubah antar versi.** Cari tahu sejak versi berapa (mainline vs backport ke LTS) dan tulis
-  syaratnya di kolom `patches`/`kernel`. Contoh nyata: `set_monitor_channel` cfg80211 (mainline 6.13,
-  di-backport ke 6.12.y - catatan Armbian menyebut 6.12.101). Satu modul gagal build = seluruh job gagal.
-- **Dependensi kernel.** Opsi Kconfig yang dibutuhkan (netfilter, conntrack, cfg80211...) -> `kernel_config_extra`.
-  Opsi yang dependensinya tak terpenuhi dikembalikan Kconfig dan dilaporkan sebagai warning setelah compile.
-- **Paket di image.** Modul Wi-Fi butuh `wpad-*`/`iw`/`wireless-regdb`; modul jaringan/filter biasanya butuh
-  daemon + LuCI. Tambahkan lewat `extra_packages` / `extra_sources`.
-- **Konflik dengan driver bawaan.** Hapus modul bawaan (`modules-remove.txt`) dan/atau blacklist di
-  `config/image-files/etc/modprobe.d/*.conf`.
-- **Perangkat keras.** Modul untuk chip yang tidak ada di STB tertentu tetap aman: ia terpasang tanpa efek dan
-  tidak membuat compile atau boot gagal. Wi-Fi SDIO butuh DTB yang menyalakan chipnya.
+  syaratnya. Contoh nyata: `set_monitor_channel` cfg80211 (mainline 6.13, di-backport ke 6.12.y - catatan
+  Armbian menyebut 6.12.101). Satu modul gagal build = job gagal, kecuali `module_failure=skip`.
+- **Dependensi kernel.** Opsi Kconfig yang dibutuhkan -> `kernel_config_extra`. Opsi yang dependensinya tak
+  terpenuhi dikembalikan Kconfig dan dilaporkan sebagai warning setelah compile.
+- **Paket di image.** Wi-Fi butuh `wpad-*`/`iw`; VPN/filter butuh daemon + LuCI. Tambahkan lewat `extra_packages` /
+  `extra_sources`. Perubahan ini memicu build ulang rootfs satu kali (lalu dipakai ulang).
+- **Konflik dengan driver bawaan.** Jadikan modul (`CONFIG_X=m`), hapus (`modules-remove.txt`) dan/atau
+  blacklist di `config/image-files/etc/modprobe.d/*.conf`.
+- **Perangkat keras.** Modul untuk chip yang tidak ada di STB tertentu umumnya terpasang tanpa efek dan tidak
+  membuat compile/boot gagal. Wi-Fi SDIO butuh DTB yang menyalakan chipnya.
 - **Lisensi dan kepercayaan.** Kode pihak ketiga dijalankan di runner Anda dan masuk ke image; periksa isinya.
 
-## 5. Recipe
+## 7. Katalog contoh (SEMUA belum diuji)
 
-`config/recipes/<nama>.conf` menggabungkan bagian `[info] [modules] [module-remove] [kernel-config]
-[sources] [packages] [openwrt-config] [notes]` (sintaks sama dengan berkas/input biasa). Aktifkan dengan
-`recipes=nama1,nama2`. Urutan penggabungan: berkas `config/...` -> recipe -> input workflow.
-Recipe dengan bagian kernel hanya berlaku pada `kernel_mode=compile`.
+Setiap contoh juga ada sebagai baris berkomentar di berkas `config/` (hapus `# ` untuk mengaktifkan).
+Kolom "Periksa" adalah asumsi yang harus Anda cek sebelum percaya hasilnya.
 
-Contoh yang disertakan: `rtl8189fs` dan `oaf` (OpenAppFilter: modul kernel + daemon + LuCI). **Keduanya contoh
-yang belum diuji**; baca `[notes]` di dalamnya dan sesuaikan.
+### 7.1 OpenAppFilter (OAF): modul + daemon + LuCI
+OAF terdiri dari tiga bagian: modul kernel (`oaf`), daemon (`open-app-filter`), antarmuka (`luci-app-oaf`).
+```
+# config/openwrt/sources.txt
+pkg OpenAppFilter https://github.com/destan19/OpenAppFilter.git master
+# config/openwrt/packages.txt
+luci-app-oaf
+# config/kernel/modules.txt
+oaf | https://github.com/destan19/OpenAppFilter.git | master | oaf/src | | yes
+```
+- Modul dibangun **dua kali**: `kmod-oaf` di rootfs dikompilasi untuk kernel OpenWrt lalu `/lib/modules`-nya
+  dibuang `remake`; `oaf.ko` yang dipakai berasal dari kernel OPHUB (baris modul di atas).
+- Periksa: source modul benar-benar di `oaf/src` dan memakai kbuild; netfilter + conntrack aktif di kernel;
+  versi kernel baru mungkin butuh patch API. Lisensi: gratis untuk pribadi, perusahaan perlu izin penulis.
 
-## 6. Membaca log
+### 7.2 AmneziaWG
+```
+# config/openwrt/sources.txt
+feed amnezia https://github.com/amnezia-vpn/amneziawg-openwrt
+# config/openwrt/packages.txt
+amneziawg-tools luci-proto-amneziawg kmod-amneziawg
+# config/kernel/modules.txt
+amneziawg | https://github.com/amnezia-vpn/amneziawg-linux-kernel-module.git | | src | @native @ksrc=kernel | yes
+```
+- Modul ini berbasis WireGuard dan untuk kernel >= 5.6 membutuhkan symlink `kernel` ke pohon source kernel di
+  dalam `src/` - itu fungsi `@ksrc=kernel`; `@native` menjalankan Makefile proyek sendiri.
+- Periksa: URL feed, nama cabang, opsi kernel yang dibutuhkan (UDP tunnel, crypto), dan kompatibilitas dengan
+  kernel 6.18. Setelah boot: `lsmod | grep amneziawg`, `awg --version`.
 
-- `plan: kernel X.Y.Z (...)` menunjukkan modul/patch apa yang dipakai untuk tiap kernel (`applied` / `skipped`).
+### 7.3 RTL8189FS (Wi-Fi SDIO, HG680P / B860H)
+```
+# config/kernel/modules.txt
+rtl8189fs | https://github.com/gustiarto/rtl8189fs-armbian.git | 786a5816 | | KCFLAGS=-Wno-error | yes | >=6.12.101:https://raw.githubusercontent.com/Ag2sap/HG680P-WiFi-Fix-Armbian-ARM64-RTL8189FS-Driver-Kernel-6.12-/refs/heads/main/patches/kernel-6.12/0001-cfg80211-set-monitor-channel-signature.patch
+# config/openwrt/packages.txt
+wpad-basic-mbedtls iw kmod-cfg80211 wireless-regdb
+```
+- Patch = penyesuaian **source driver** ke API cfg80211 baru (`set_monitor_channel` menerima `struct net_device *dev`);
+  syarat `>=6.12.101` dari catatan Armbian. Alternatif sumber: `elsangithub/Driver_rtl8189fs_for_HG680P_Wifion`.
+- Periksa: commit `786a5816` (dipakai skrip repo Ag2sap), isi patch, dan DTB. Chip aktif bila
+  `cat /sys/bus/sdio/devices/*/device` = `0xf179`; bila kosong, modul terpasang tanpa efek.
+
+### 7.4 Realtek r8125 (NIC 2,5 GbE) - contoh *mengganti* driver bawaan
+```
+# config/kernel/modules.txt
+r8125 | https://github.com/awesometic/realtek-r8125-dkms.git | master | src | ENABLE_RSS_SUPPORT=y ENABLE_MULTIPLE_TX_QUEUE=y | yes
+# config/kernel/config.fragment      (hanya bila r8169 built-in)
+CONFIG_R8169=m
+# config/kernel/modules-remove.txt
+r8169
+# config/image-files/etc/modprobe.d/blacklist-r8169.conf
+blacklist r8169
+```
+- Periksa: `r8169` built-in atau modul (`zcat /proc/config.gz | grep R8169`); NIC lain yang memakai `r8169`
+  ikut mati; opsi build yang tersedia di versi driver; patch API untuk kernel baru.
+
+### 7.5 Wi-Fi USB Realtek (mis. RTL8811CU/8821CU)
+```
+# config/kernel/modules.txt
+rtl8821cu | https://github.com/morrownr/8821cu-20210916.git | main | | CONFIG_PLATFORM_I386_PC=n CONFIG_PLATFORM_ARM64_RPI=y | yes
+# config/openwrt/packages.txt   (bila perangkat muncul sebagai flashdisk dulu)
+usb-modeswitch
+```
+- Periksa: **driver bawaan kernel (rtw88) sering sudah mendukung chip ini**; flag platform ARM64 mengikuti
+  Makefile proyek; kompatibilitas dengan 6.12/6.18 (driver "2021" sering butuh patch).
+
+## 8. Membaca log
+
+- `plan: kernel X.Y.Z (...)`: modul/patch yang dipakai untuk tiap kernel (`applied` / `skipped`).
 - `preflight: <modul>: OK` = source + patch + subdir valid. Error di sini muncul sebelum compile dimulai.
 - `[ OK ] <modul>: N module(s)` = `.ko` terbentuk; `vermagic ... != kernel` = modul tidak dibangun terhadap
   kernel yang sama (periksa `kernel_sign`).
-- Hasil akhir ada di `modules-<versi>.tar.gz` -> folder `extra/<modul>/`.
+- Hasil akhir: `modules-<versi>.tar.gz` -> folder `extra/<modul>/`.
+''',
+    'docs/HOW-IT-WORKS.md': r'''# Cara kerja
+
+## Alur workflow image
+
+```
+prepare ──► check-kernel (hanya check_only + compile)
+        ├─► kernel (matrix per seri, runner ARM; hanya compile)
+        ├─► rootfs (dilewati bila rootfs identik ada di cache)
+        └─► package (matrix per kelompok board) ──► finalize
+```
+
+- **prepare**: resolusi versi OpenWrt (+ commit-nya), validasi input, pemilihan board, pencatatan commit OPHUB,
+  sidik jari rootfs + pencarian cache, ringkasan rencana, pembuatan Release (kecuali `check_only`).
+- **kernel**: kernel OPHUB dikompilasi, lalu kustomisasi (modul eksternal, penghapusan modul, repack).
+- **rootfs**: OpenWrt stable dikompilasi dari source memakai `.config` minimal (`seed.config` + `packages.txt`).
+- **package**: rantai OPHUB (`remake`) membungkus rootfs + kernel menjadi image `*.img.gz` per board.
+
+## Release yang dibuat
+
+| Tag | Isi |
+|---|---|
+| `OpenWrt_openwrt_<seri>_<YYYY.MM>` | image `*.img.gz` + catatan (versi, kernel, commit OPHUB). Mengandung `_openwrt_<seri>_` agar update online luci-app-amlogic cocok |
+| `kernel_<usage>` | kernel kustom `<versi>.tar.gz` (+ `deb-...`) untuk update kernel online & `kernel_mode=release` |
+| `rootfs_cache` | cache rootfs (`<sidik-jari>-rootfs.tar.gz`, `-config`, `-packages.manifest`); hanya 5 build terbaru disimpan |
+
+## Pakai ulang rootfs
+
+Rootfs punya **sidik jari** dari semua yang memengaruhinya: commit OpenWrt, `seed.config`, `packages.txt`,
+`sources.txt`, `diy-part*.sh`, `config/openwrt/files/**`, input `extra_*`/`uci_defaults_inline`/`openwrt_ip`,
+commit `luci-app-amlogic` dan tiap sumber pihak ketiga, serta logika build repo ini. Sidik jari sama = rootfs
+lama dipakai (hemat 3-5 jam); beda = dibangun ulang otomatis.
+
+- **Tidak** memengaruhi sidik jari (jadi tidak memicu rebuild): `openwrt_board`, `openwrt_kernel`, `kernel_sign`,
+  modul kernel, `config/kernel/**`, `config/image-files/**`, `builder_name`, `openwrt_size`.
+- Tidak terdeteksi: feed resmi OpenWrt yang berubah sementara ref/commit tetap sama -> pakai `rootfs_reuse=rebuild`.
+- Mengganti `kernel_mode` ke/dari `ophub` memicu rebuild (alamat repo kernel ikut tertanam di image).
+
+## Mode cek saja (`check_only`)
+
+Berhenti sebelum compile. Yang diperiksa: format & bentrok input, versi OpenWrt, daftar board, keberadaan Release
+kernel (mode `release`), sumber modul + patch + subdir + config kernel, serta hasil `make defconfig` (paket yang
+masuk/gugur). Yang **tidak** dibuktikan: modul benar-benar terkompilasi, image bisa boot, paket berjalan.
+Perkiraan waktu: belasan menit (terutama persiapan feed OpenWrt).
+
+## Commit OPHUB
+
+Workflow memakai aksi OPHUB `@main`, sehingga selalu memakai OPHUB terbaru. Commit tiap repo OPHUB dicatat
+di ringkasan run dan catatan Release. Bila build tiba-tiba berubah/rusak tanpa perubahan di repo ini, bandingkan
+commit OPHUB dengan run sebelumnya. (SHA diambil saat tahap prepare; bisa berbeda tipis bila OPHUB commit di tengah run.)
+
+## Runner
+
+Compile kernel memakai `ubuntu-26.04-arm`. Repo publik: 4 vCPU gratis. Repo privat: 2 vCPU dan memakai menit paket
+Anda, jadi build lebih lambat dan compile kernel bisa mendekati batas 6 jam per job.
+''',
+    'docs/INPUTS.md': r'''# Referensi input workflow
+
+Setiap input diberi tag kategori di awal deskripsinya (urutan di layar GitHub mengikuti urutan penulisan):
+
+| Tag | Arti |
+|---|---|
+| `[DASAR]` | apa yang dibuat |
+| `[ROOTFS]` | isi sistem OpenWrt (paket, sumber, IP, uci-defaults) |
+| `[KERNEL]` | dari mana kernelnya |
+| `[KUSTOM-KERNEL]` | kustomisasi kernel - **hanya berlaku bila `kernel_mode=compile`** |
+| `[IMAGE]` | pembungkusan image per board |
+| `[LANJUT]` | pengaturan lanjutan - biarkan default bila ragu |
+
+Prinsip: hal yang **tetap** (daftar paket, modul kernel, config) sebaiknya ditulis di berkas `config/` (tercatat
+bersama commit, bisa diulang persis). Input workflow untuk hal yang **berubah tiap run** atau percobaan sementara.
+
+## A. Workflow "Build OpenWrt stable system image"
+
+| Input | Berlaku bila | Keterangan |
+|---|---|---|
+| `check_only` | selalu | Dry-run: validasi input, versi, board, modul/patch, hasil `make defconfig`; lalu berhenti. Tanpa compile/upload/Release |
+| `openwrt_release` | selalu | `latest-stable`, `old-stable` (dicari otomatis), tag/branch tertentu, atau `custom` |
+| `openwrt_custom_ref` | `openwrt_release=custom` | Tag/branch bebas (mis. `v23.05.6`). Terisi tetapi release bukan `custom` = diabaikan (warning) |
+| `openwrt_board` | selalu | `all`, `amlogic`/`rockchip`/`allwinner`, `first50`, `range0_30`, atau nama dipisah koma. Daftar: `docs/boards.txt` |
+| `extra_packages` | selalu | Tambah/hapus paket: `nama`, `-nama`, `nama:m`. Melengkapi `packages.txt` |
+| `extra_sources` | selalu | `feed NAMA URL [branch]` / `pkg NAMA URL [branch]`, dipisah `;`. Melengkapi `sources.txt` |
+| `extra_config` | selalu | Baris `.config` OpenWrt mentah, dipisah `;` (lanjut) |
+| `uci_defaults_inline` | selalu | Perintah shell sekali jalan saat boot pertama. Skrip panjang: `config/openwrt/files/etc/uci-defaults/` |
+| `openwrt_ip` | selalu | IP LAN bawaan (divalidasi) |
+| `rootfs_reuse` | selalu | `auto` pakai ulang rootfs identik dari Release `rootfs_cache`; `rebuild` paksa bangun ulang |
+| `kernel_mode` | selalu | `compile` bangun kernel sekarang; `release` pakai Release `kernel_<usage>` repo ini; `ophub` kernel resmi |
+| `openwrt_kernel` | selalu | Seri kernel (mis. `6.12.y_6.18.y`). Board yang tak mendukung seri itu dilewati |
+| `kernel_usage` | selalu | Keluarga tag (`stable`/`flippy`/`beta`) untuk Release kernel |
+| `kernel_sign` | `compile` | Signature kernel, mis. `-nama` -> `6.12.x-nama` |
+| `kernel_modules_extra` | `compile` | Modul eksternal (lihat `EXTERNAL-MODULES.md`) |
+| `kernel_modules_remove` | `compile` | Modul bawaan yang dihapus |
+| `kernel_config_extra` | `compile` | Ubah `.config` kernel |
+| `module_failure` | `compile` | `stop` (job gagal) / `skip` (modul bermasalah dilewati) |
+| `kernel_publish` | `compile` | Unggah kernel ke Release `kernel_<usage>` |
+| `builder_name` | selalu | Nama pembuat di banner image |
+| `openwrt_size` | selalu | Ukuran rootfs MiB (kosong = default OPHUB) |
+| `kernel_source`, `kernel_toolchain` | `compile` | Lanjutan; biarkan default |
+
+### Aturan bentrok (dicek otomatis di awal, gagal dalam detik)
+
+- `kernel_mode` bukan `compile` **dan** salah satu dari `kernel_sign` (selain `-custom`), `kernel_modules_extra`,
+  `kernel_modules_remove`, `kernel_config_extra`, `module_failure=skip`, `kernel_source`/`kernel_toolchain` (bukan
+  default) terisi -> **error** (opsi itu tidak akan berlaku).
+- `kernel_mode=release` tetapi Release `kernel_<usage>` belum ada / tidak berisi seri yang diminta -> **error**.
+- `openwrt_release=custom` tanpa `openwrt_custom_ref` -> **error**; sebaliknya -> warning.
+- `openwrt_ip`, `openwrt_size`, `builder_name`, `kernel_sign`, `openwrt_kernel` salah format -> **error**.
+- `openwrt_board` berisi board vendor (rk3588, rk35xx, ...) saat `compile`/`release` -> board itu dilewati
+  (info di ringkasan); bila tidak ada board tersisa -> **error** (gunakan `kernel_mode=ophub`).
+- Ringkasan "input yang dipakai / diabaikan" muncul di halaman run (*Job summary*).
+
+## B. Workflow "Compile kernel (custom)"
+
+| Input | Keterangan |
+|---|---|
+| `check_only` | Dry-run: validasi input, sumber modul, patch, config kernel; lalu berhenti |
+| `kernel_version` | Seri kernel (`all` = satu job per seri) |
+| `kernel_usage` | Tag Release tujuan `kernel_<usage>` |
+| `upload_release` | Unggah ke Release repo ini (selain artifact) |
+| `kernel_sign`, `kernel_modules_extra`, `kernel_modules_remove`, `kernel_config_extra`, `module_failure` | Kustomisasi, sama seperti di atas |
+| `kernel_source`, `kernel_toolchain`, `kernel_package`, `config_flavor`, `docker_image`, `kernel_auto`, `delete_source`, `ccache_clear` | `[LANJUT]`, diwarisi dari workflow OPHUB |
+
+`kernel_package=dtbs` tidak membangun modul: modul eksternal/penghapusan diabaikan (warning).
+
+## C. Resep run umum
+
+| Tujuan | Atur |
+|---|---|
+| Uji tanpa membuang menit | `check_only=true` (semua input lain seperti rencana build sebenarnya) |
+| Satu board, kernel resmi | `openwrt_board=s905x3`, `kernel_mode=ophub` |
+| Satu board, kernel kustom | `openwrt_board=s905x3`, `kernel_mode=compile`, `openwrt_kernel=6.12.y`, `kernel_sign=-nama` |
+| Ganti board saja (rootfs sama) | ubah `openwrt_board`; rootfs dipakai ulang otomatis |
+| Semua board untuk komunitas | `openwrt_board=all` (banyak job; di repo privat cepat menghabiskan menit gratis) |
+| Hanya kernel + modul | workflow *Compile kernel (custom)*, lalu image dengan `kernel_mode=release` |
+''',
+    'scripts/check_inputs.py': r'''#!/usr/bin/env python3
+"""Validate workflow inputs, detect conflicts and print an "effective inputs" summary (stdlib only).
+
+Inputs arrive as environment variables IN_<NAME> (upper-case input name). Usage:
+    check_inputs.py image      # workflow: Build OpenWrt stable system image
+    check_inputs.py kernel     # workflow: Compile kernel (custom)
+
+Errors stop the run in seconds (exit 1); warnings are annotations. Results (normalised values,
+matrices, tag names) are written to $GITHUB_OUTPUT; a summary is appended to $GITHUB_STEP_SUMMARY.
+"""
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+
+IP_RE = re.compile(r"^((25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(25[0-5]|2[0-4]\d|1?\d?\d)$")
+KERNEL_ITEM_RE = re.compile(r"^\d+\.\d+\.y$")
+SLUG_RE = re.compile(r"^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$")
+
+errors, warnings, used, ignored = [], [], [], []
+
+
+def inp(name, default=""):
+    return os.environ.get("IN_" + name.upper(), default).strip()
+
+
+def err(msg):
+    errors.append(msg)
+
+
+def warn(msg):
+    warnings.append(msg)
+
+
+def blank(value):
+    return not value or not value.strip()
+
+
+def normalise_sign(raw):
+    sign = (raw or "").replace(" ", "-")
+    if not sign:
+        sign = "-custom"
+    if not sign.startswith("-"):
+        sign = "-" + sign
+    if not re.match(r"^-[A-Za-z0-9._-]+$", sign):
+        err("kernel_sign hanya boleh berisi huruf, angka, '.', '_' dan '-'.")
+    return sign
+
+
+def gh_release_assets(repo, tag):
+    if not repo:
+        return None
+    res = subprocess.run(["gh", "api", f"repos/{repo}/releases/tags/{tag}"], capture_output=True, text=True)
+    if res.returncode != 0:
+        return []
+    try:
+        return [a["name"] for a in json.loads(res.stdout).get("assets", [])]
+    except ValueError:
+        return []
+
+
+def write_outputs(pairs):
+    path = os.environ.get("GITHUB_OUTPUT")
+    lines = [f"{k}={v}" for k, v in pairs.items()]
+    if path:
+        with open(path, "a", encoding="utf-8") as fh:
+            fh.write("\n".join(lines) + "\n")
+    else:
+        print("\n".join(lines))
+
+
+def write_summary(title):
+    path = os.environ.get("GITHUB_STEP_SUMMARY")
+    if not path:
+        return
+    with open(path, "a", encoding="utf-8") as fh:
+        fh.write(f"### {title}\n")
+        if used:
+            fh.write("**Dipakai:**\n" + "".join(f"- {u}\n" for u in used))
+        if ignored:
+            fh.write("**Diabaikan pada run ini:**\n" + "".join(f"- {i}\n" for i in ignored))
+        if warnings:
+            fh.write("**Peringatan:**\n" + "".join(f"- {w}\n" for w in warnings))
+        if errors:
+            fh.write("**Error:**\n" + "".join(f"- {e}\n" for e in errors))
+
+
+def finish(title):
+    for w in warnings:
+        print(f"::warning::{w}")
+    for e in errors:
+        print(f"::error::{e}")
+    write_summary(title)
+    if errors:
+        sys.exit(1)
+
+
+# --------------------------------------------------------------------------- image workflow
+def check_image():
+    mode = inp("kernel_mode", "compile")
+    release = inp("openwrt_release", "latest-stable")
+    custom_ref = inp("openwrt_custom_ref")
+    check_only = inp("check_only", "false") == "true"
+    kernels = inp("openwrt_kernel", "6.12.y_6.18.y")
+    usage = inp("kernel_usage", "stable")
+    sign = normalise_sign(inp("kernel_sign"))
+    builder = inp("builder_name", "yourname").replace(" ", "-") or "yourname"
+    repo = os.environ.get("GITHUB_REPOSITORY", "")
+    series_branch = os.environ.get("SERIES_BRANCH", "openwrt")
+    def_source = os.environ.get("DEFAULT_KERNEL_SOURCE", "")
+    def_toolchain = os.environ.get("DEFAULT_KERNEL_TOOLCHAIN", "")
+
+    if check_only:
+        used.append("**check_only**: hanya validasi - tidak ada compile, upload, atau Release")
+
+    # --- compile-only inputs vs kernel_mode
+    compile_only = []
+    if inp("kernel_sign") and sign != "-custom":
+        compile_only.append("kernel_sign")
+    for name in ("kernel_config_extra", "kernel_modules_extra", "kernel_modules_remove"):
+        if not blank(inp(name)):
+            compile_only.append(name)
+    if inp("module_failure", "stop") != "stop":
+        compile_only.append("module_failure=skip")
+    if def_source and inp("kernel_source", def_source) != def_source:
+        compile_only.append("kernel_source")
+    if def_toolchain and inp("kernel_toolchain", def_toolchain) != def_toolchain:
+        compile_only.append("kernel_toolchain")
+    if mode != "compile":
+        if compile_only:
+            err(f"kernel_mode={mode} memakai kernel yang sudah jadi, sehingga input berikut TIDAK berlaku: "
+                f"{', '.join(compile_only)}. Pilih kernel_mode=compile, atau kosongkan/kembalikan ke default.")
+        ignored.append(f"opsi [KUSTOM-KERNEL] (kernel_mode={mode})")
+        if inp("kernel_publish", "true") == "true" and mode == "release":
+            ignored.append("kernel_publish (tidak ada kernel yang dibangun)")
+    else:
+        used.append(f"kernel_mode=compile: kernel dibangun pada run ini, signature `{sign}`")
+
+    # --- openwrt release / ref
+    if release == "custom" and blank(custom_ref):
+        err("openwrt_release=custom membutuhkan openwrt_custom_ref (tag atau branch, mis. v23.05.6).")
+    if release != "custom" and not blank(custom_ref):
+        warn("openwrt_custom_ref diabaikan karena openwrt_release bukan 'custom'.")
+        ignored.append("openwrt_custom_ref")
+
+    # --- simple formats
+    ip = inp("openwrt_ip", "192.168.1.1")
+    if not IP_RE.match(ip):
+        err(f"openwrt_ip '{ip}' bukan alamat IPv4 yang valid.")
+    size = inp("openwrt_size")
+    if size and not re.match(r"^\d{3,5}$", size):
+        err(f"openwrt_size '{size}' harus berupa angka MiB (mis. 1024).")
+    if not re.match(r"^[A-Za-z0-9._-]+$", builder):
+        err("builder_name hanya boleh berisi huruf, angka, '.', '_' dan '-'.")
+    if blank(inp("openwrt_board", "all")):
+        err("openwrt_board tidak boleh kosong (isi 'all' atau nama board).")
+    items = [k for k in re.split(r"[_,\s]+", kernels) if k]
+    for k in items:
+        if not KERNEL_ITEM_RE.match(k):
+            err(f"openwrt_kernel berisi '{k}': format yang benar seperti 6.12.y atau 6.12.y_6.18.y.")
+
+    # --- kernel_mode=release needs a Release in THIS repo
+    if mode == "release" and not errors:
+        assets = gh_release_assets(repo, f"kernel_{usage}")
+        if assets is not None:
+            if not assets:
+                err(f"kernel_mode=release membutuhkan Release 'kernel_{usage}' di repo ini, tetapi belum ada. "
+                    f"Jalankan dulu kernel_mode=compile (dengan kernel_publish) atau workflow 'Compile kernel'.")
+            else:
+                for k in items:
+                    series = k[:-2]
+                    if not any(re.match(rf"^{re.escape(series)}\.\d+\.tar\.gz$", a) for a in assets):
+                        err(f"Release kernel_{usage} belum berisi kernel seri {series}. Tersedia: "
+                            f"{', '.join(sorted(a for a in assets if not a.startswith('deb-'))) or '(kosong)'}")
+
+    # --- derived values
+    matrix = {"include": [{"kernel_version": "none"}]}
+    if mode == "compile":
+        matrix = {"include": [{"kernel_version": k} for k in items]}
+    kernel_repo = "ophub/kernel" if mode == "ophub" else repo
+    build_tag = f"OpenWrt_openwrt_{series_branch}_{time.strftime('%Y.%m')}"
+    used.append(f"OpenWrt `{release if release != 'custom' else custom_ref}`; board `{inp('openwrt_board', 'all')}`")
+    used.append(f"kernel `{mode}`, seri `{kernels}`, tag keluarga `{usage}`")
+    if inp("rootfs_reuse", "auto") == "rebuild":
+        used.append("rootfs_reuse=rebuild: rootfs dibangun ulang walau identik")
+
+    finish("Ringkasan input (hasil validasi)")
+    write_outputs({
+        "kernel_matrix": json.dumps(matrix, separators=(",", ":")),
+        "kernel_sign": sign, "kernel_repo_slug": kernel_repo, "build_tag": build_tag, "builder": builder,
+    })
+
+
+# --------------------------------------------------------------------------- kernel workflow
+def check_kernel():
+    version = inp("kernel_version", "6.18.y")
+    sign = normalise_sign(inp("kernel_sign"))
+    package = inp("kernel_package", "all")
+    all_versions = [v for v in os.environ.get("ALL_KERNEL_VERSIONS", "").split() if v]
+    if version != "all" and not KERNEL_ITEM_RE.match(version):
+        err(f"kernel_version '{version}' tidak valid (contoh 6.12.y).")
+    if package == "dtbs":
+        having = [n for n in ("kernel_modules_extra", "kernel_modules_remove") if not blank(inp(n))]
+        if having:
+            warn(f"kernel_package=dtbs tidak membangun modul; input berikut diabaikan: {', '.join(having)}.")
+            ignored.extend(having)
+    if inp("check_only", "false") == "true":
+        used.append("**check_only**: hanya validasi - tidak ada compile, upload, atau Release")
+    used.append(f"kernel `{version}`, signature `{sign}`, tag rilis `kernel_{inp('kernel_usage', 'stable')}`")
+    if version == "all":
+        items = all_versions
+    else:
+        items = [version]
+    matrix = {"include": [{"kernel_version": v} for v in items]}
+    finish("Ringkasan input (hasil validasi)")
+    write_outputs({"matrix": json.dumps(matrix, separators=(",", ":")), "sign": sign})
+
+
+def main():
+    if len(sys.argv) != 2 or sys.argv[1] not in ("image", "kernel"):
+        print(__doc__)
+        sys.exit(2)
+    (check_image if sys.argv[1] == "image" else check_kernel)()
+
+
+if __name__ == "__main__":
+    main()
 ''',
     'scripts/kernel_config.py': r'''#!/usr/bin/env python3
 """Apply / verify kernel .config fragments on OPHUB kernel config templates (stdlib only).
@@ -2744,7 +3228,7 @@ if __name__ == "__main__":
     'scripts/kernel_ext.py': r'''#!/usr/bin/env python3
 """External kernel module helper (stdlib only).
 
-External module spec (one per line in config/kernel/modules.txt or in a recipe; or ';'
+External module spec (one per line in config/kernel/modules.txt; or ';'
 separated in the `kernel_modules_extra` workflow input):
 
     name | source | ref | subdir | make_args | autoload | patches | kernel
@@ -2754,7 +3238,8 @@ separated in the `kernel_modules_extra` workflow input):
   ref        optional branch / tag / commit SHA (git sources only)
   subdir     optional sub directory that contains the Makefile (e.g. src)
   make_args  optional extra make arguments, space separated (KEY=value ...)
-             special token  @native  = run the project's own Makefile instead of kbuild
+             special tokens: @native      = run the project's own Makefile instead of kbuild
+                             @ksrc=NAME   = symlink NAME (inside the build dir) -> compiled kernel tree
   autoload   yes (default) | no  -> add the built .ko names to /etc/modules.d in the image
   patches    optional, space separated list of patches for the MODULE source:
                [CONDITION:]https://host/file.patch      or      [CONDITION:]local:path/in/repo.patch
@@ -2800,6 +3285,22 @@ def die(msg):
 
 def warn(msg):
     print(f"::warning::{msg}")
+
+
+class ModuleError(Exception):
+    """A problem tied to ONE module (so that module_failure=skip can drop just that module)."""
+
+
+def drop_modules(ext, failed, why_by_name):
+    """Rewrite modules.list without the failed modules and record them in failed.txt."""
+    path = os.path.join(ext, "modules.list")
+    keep = [m for m in load_modules(path) if m[0] not in failed]
+    with open(path, "w", encoding="utf-8") as fh:
+        for m in keep:
+            fh.write("|".join(m) + "\n")
+    with open(os.path.join(ext, "failed.txt"), "a", encoding="utf-8") as fh:
+        for n in sorted(failed):
+            fh.write(f"{n}: {why_by_name.get(n, 'gagal')}\n")
 
 
 def read_file(path):
@@ -2981,42 +3482,56 @@ def looks_like_patch(text):
     return bool(re.search(r"^(diff --git |--- |@{2} )", text, re.M)) and "+++ " in text
 
 
+def fetch_one(name, idx, tok, pdir, ws):
+    cond, src = split_patch_token(tok)
+    dest_dir = os.path.join(pdir, name)
+    os.makedirs(dest_dir, exist_ok=True)
+    dest = os.path.join(dest_dir, f"{idx:02d}.patch")
+    if src.startswith("local:"):
+        path = os.path.realpath(os.path.join(ws, src[len("local:"):]))
+        if not path.startswith(ws + os.sep) or not os.path.isfile(path):
+            raise ModuleError(f"Module {name}: local patch not found in the repository: {src}")
+        with open(path, "rb") as fh:
+            data = fh.read()
+    else:
+        req = urllib.request.Request(src, headers={"User-Agent": "openwrt-stable-ophub"})
+        try:
+            with urllib.request.urlopen(req, timeout=60) as resp:  # nosec - https only, validated
+                data = resp.read(MAX_PATCH_BYTES + 1)
+        except Exception as exc:  # noqa: BLE001
+            raise ModuleError(f"Module {name}: cannot download patch {src}: {exc}")
+    if len(data) > MAX_PATCH_BYTES:
+        raise ModuleError(f"Module {name}: patch {src} is larger than {MAX_PATCH_BYTES // 1024} KiB")
+    text = data.decode("utf-8", errors="replace")
+    if not looks_like_patch(text):
+        raise ModuleError(f"Module {name}: {src} does not look like a unified diff "
+                          f"(for GitHub use the 'Raw' URL, not the HTML page)")
+    with open(dest, "w", encoding="utf-8", newline="\n") as fh:
+        fh.write(text if text.endswith("\n") else text + "\n")
+    print(f"fetch: {name}/{idx:02d}.patch  cond={cond or 'always'}  <- {src}")
+
+
 def cmd_fetch(args):
     mods = load_modules(os.path.join(args.ext, "modules.list"))
     pdir = os.path.join(args.ext, "patches")
     shutil.rmtree(pdir, ignore_errors=True)
     ws = os.path.realpath(args.workspace)
-    total = 0
+    total, failed, why = 0, set(), {}
     for name, _k, _s, _r, _sd, _ma, _au, patches, _kc in mods:
-        for idx, tok in enumerate(patches.split(), 1):
-            cond, src = split_patch_token(tok)
-            dest_dir = os.path.join(pdir, name)
-            os.makedirs(dest_dir, exist_ok=True)
-            dest = os.path.join(dest_dir, f"{idx:02d}.patch")
-            if src.startswith("local:"):
-                path = os.path.realpath(os.path.join(ws, src[len("local:"):]))
-                if not path.startswith(ws + os.sep) or not os.path.isfile(path):
-                    die(f"Module {name}: local patch not found in the repository: {src}")
-                with open(path, "rb") as fh:
-                    data = fh.read()
+        try:
+            for idx, tok in enumerate(patches.split(), 1):
+                fetch_one(name, idx, tok, pdir, ws)
+                total += 1
+        except ModuleError as exc:
+            if args.on_fail == "skip":
+                print(f"::warning::{exc} -> modul DILEWATI (module_failure=skip)")
+                failed.add(name)
+                why[name] = str(exc).split(": ", 1)[-1][:160]
             else:
-                req = urllib.request.Request(src, headers={"User-Agent": "openwrt-stable-ophub"})
-                try:
-                    with urllib.request.urlopen(req, timeout=60) as resp:  # nosec - https only, validated
-                        data = resp.read(MAX_PATCH_BYTES + 1)
-                except Exception as exc:  # noqa: BLE001
-                    die(f"Module {name}: cannot download patch {src}: {exc}")
-            if len(data) > MAX_PATCH_BYTES:
-                die(f"Module {name}: patch {src} is larger than {MAX_PATCH_BYTES // 1024} KiB")
-            text = data.decode("utf-8", errors="replace")
-            if not looks_like_patch(text):
-                die(f"Module {name}: {src} does not look like a unified diff "
-                    f"(for GitHub use the 'Raw' URL, not the HTML page)")
-            with open(dest, "w", encoding="utf-8", newline="\n") as fh:
-                fh.write(text if text.endswith("\n") else text + "\n")
-            total += 1
-            print(f"fetch: {name}/{idx:02d}.patch  cond={cond or 'always'}  <- {src}")
-    print(f"fetch: {total} patch file(s)")
+                die(str(exc))
+    if failed:
+        drop_modules(args.ext, failed, why)
+    print(f"fetch: {total} patch file(s)" + (f", {len(failed)} module(s) skipped" if failed else ""))
 
 
 # --------------------------------------------------------------------------- plan (per kernel tree)
@@ -3102,6 +3617,39 @@ def apply_patch(patch_file, workdir):
     return None, last[-600:]
 
 
+def preflight_one(args, ws, tmp, kver, mod):
+    name, kind, src, ref, subdir, margs, auto, patches, kcond = mod
+    if not cond_match(kcond, kver):
+        print(f"preflight: {name}: skipped for series {args.series} (kernel condition '{kcond}')")
+        return
+    dest = os.path.join(tmp, name)
+    try:
+        clone_module(kind, src, ref, dest, ws)
+    except subprocess.CalledProcessError as exc:
+        raise ModuleError(f"Module {name}: cannot fetch source ({src} {ref}): "
+                          f"{(exc.stderr or '').strip()[-300:]}")
+    notes = []
+    for idx, tok in enumerate(patches.split(), 1):
+        cond, _s = split_patch_token(tok)
+        if not cond_match(cond, kver):
+            notes.append(f"patch {idx:02d} not needed for {args.series}")
+            continue
+        pfile = os.path.abspath(os.path.join(args.ext, "patches", name, f"{idx:02d}.patch"))
+        level, msg = apply_patch(pfile, dest)
+        if level is None:
+            raise ModuleError(
+                f"Module {name}: patch {idx:02d} (condition '{cond or 'always'}') does not apply to "
+                f"{src} {ref or '(default branch)'} for kernel series {args.series}:\n{msg}\n"
+                f"Fix the patch/ref, or restrict it with a kernel condition such as '>=6.12.101:'.")
+        notes.append(f"patch {idx:02d} applies ({level})")
+    mdir = os.path.join(dest, subdir) if subdir else dest
+    has_mk = any(os.path.isfile(os.path.join(mdir, f)) for f in ("Makefile", "Kbuild", "GNUmakefile"))
+    if not os.path.isdir(mdir) or not has_mk:
+        raise ModuleError(f"Module {name}: no Makefile/Kbuild in '{subdir or '.'}' of the source tree; "
+                          f"check the subdir field.")
+    print(f"preflight: {name}: OK" + (" | " + "; ".join(notes) if notes else ""))
+
+
 def cmd_preflight(args):
     mods = load_modules(os.path.join(args.ext, "modules.list"))
     m = re.match(r"^(\d+)\.(\d+)", args.series or "")
@@ -3111,49 +3659,24 @@ def cmd_preflight(args):
     kver = (int(m.group(1)), int(m.group(2)), 999)  # newest of the series (kernel_auto=true)
     ws = os.path.realpath(args.workspace)
     tmp = tempfile.mkdtemp(prefix="preflight-")
-    failures = 0
+    failed, why, errors = set(), {}, []
     try:
-        for name, kind, src, ref, subdir, margs, auto, patches, kcond in mods:
-            if not cond_match(kcond, kver):
-                print(f"preflight: {name}: skipped for series {args.series} (kernel condition '{kcond}')")
-                continue
-            dest = os.path.join(tmp, name)
+        for mod in mods:
             try:
-                clone_module(kind, src, ref, dest, ws)
-            except subprocess.CalledProcessError as exc:
-                print(f"::error::Module {name}: cannot fetch source ({src} {ref}): "
-                      f"{(exc.stderr or '').strip()[-300:]}")
-                failures += 1
-                continue
-            notes, broken = [], False
-            for idx, tok in enumerate(patches.split(), 1):
-                cond, _s = split_patch_token(tok)
-                if not cond_match(cond, kver):
-                    notes.append(f"patch {idx:02d} not needed for {args.series}")
-                    continue
-                pfile = os.path.abspath(os.path.join(args.ext, "patches", name, f"{idx:02d}.patch"))
-                level, msg = apply_patch(pfile, dest)
-                if level is None:
-                    print(f"::error::Module {name}: patch {idx:02d} (condition '{cond or 'always'}') does not apply "
-                          f"to {src} {ref or '(default branch)'} for kernel series {args.series}:\n{msg}\n"
-                          f"Fix the patch/ref, or restrict it with a kernel condition such as '>=6.12.101:'.")
-                    failures += 1
-                    broken = True
-                    break
-                notes.append(f"patch {idx:02d} applies ({level})")
-            if broken:
-                continue
-            mdir = os.path.join(dest, subdir) if subdir else dest
-            has_mk = any(os.path.isfile(os.path.join(mdir, f)) for f in ("Makefile", "Kbuild", "GNUmakefile"))
-            if not os.path.isdir(mdir) or not has_mk:
-                print(f"::error::Module {name}: no Makefile/Kbuild in '{subdir or '.'}' of the source tree; "
-                      f"check the subdir field.")
-                failures += 1
-                continue
-            print(f"preflight: {name}: OK" + (" | " + "; ".join(notes) if notes else ""))
+                preflight_one(args, ws, tmp, kver, mod)
+            except ModuleError as exc:
+                if args.on_fail == "skip":
+                    print(f"::warning::{exc} -> modul DILEWATI (module_failure=skip)")
+                    failed.add(mod[0])
+                    why[mod[0]] = str(exc).split(": ", 1)[-1].splitlines()[0][:160]
+                else:
+                    print(f"::error::{exc}")
+                    errors.append(mod[0])
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
-    if failures:
+    if failed:
+        drop_modules(args.ext, failed, why)
+    if errors:
         sys.exit(1)
 
 
@@ -3178,6 +3701,7 @@ def main():
     f = sub.add_parser("fetch")
     f.add_argument("--ext", required=True)
     f.add_argument("--workspace", required=True)
+    f.add_argument("--on-fail", choices=["stop", "skip"], default="stop")
     f.set_defaults(fn=cmd_fetch)
     p = sub.add_parser("plan")
     p.add_argument("--ext", required=True)
@@ -3187,6 +3711,7 @@ def main():
     pf.add_argument("--ext", required=True)
     pf.add_argument("--series", default="")
     pf.add_argument("--workspace", required=True)
+    pf.add_argument("--on-fail", choices=["stop", "skip"], default="stop")
     pf.set_defaults(fn=cmd_preflight)
     args = ap.parse_args()
     args.fn(args)
@@ -3209,9 +3734,10 @@ if __name__ == "__main__":
 #   SIGN        kernel signature used for compile, e.g. -custom
 #   TOOLCHAIN   gcc | gcc-15.3 | clang  (same value passed to the OPHUB compile)
 #   JOBS        parallel jobs (default: nproc)
-#   EXT_ALLOW_FAIL  true -> keep going when a module fails (default false)
+#   EXT_ALLOW_FAIL  true -> a failing module is skipped and listed in failed.txt (default false = abort)
 #
-# modules.list line: name|type|source|ref|subdir|make_args|autoload
+# plan line (per kernel tree): name|type|source|ref|subdir|make_args|autoload|patchfiles
+# make_args tokens: @native (use the project's own Makefile)  @ksrc=NAME (symlink NAME -> kernel tree)
 #==============================================================================
 set -uo pipefail
 
@@ -3230,6 +3756,12 @@ failures=0
 info() { echo -e "[ \033[94mINFO\033[0m ] $*"; }
 ok() { echo -e "[ \033[92mOK\033[0m ] $*"; }
 err() { echo -e "[ \033[91mERROR\033[0m ] $*"; }
+# fail_mod <module> <kernel> <reason>: count + remember (the host prints failed.txt in "skip" mode)
+fail_mod() {
+    err "$1 ($2): $3"
+    failures=$((failures + 1))
+    echo "$1 [kernel $2]: $3" >>"${EXT_DIR}/failed.txt"
+}
 
 [[ -s "${LIST}" ]] || { info "No external modules requested."; exit 0; }
 command -v make >/dev/null || { err "make not found"; exit 1; }
@@ -3333,21 +3865,33 @@ for tree in "${KSRC_ROOT}"/*/; do
 
     while IFS='|' read -r -u 3 name kind src ref subdir margs auto patches; do
         [[ -n "${name}" ]] || continue
-        ensure_src "${name}" "${kind}" "${src}" "${ref}" || { failures=$((failures + 1)); continue; }
+        ensure_src "${name}" "${kind}" "${src}" "${ref}" || { fail_mod "${name}" "${kver}" "source cannot be fetched"; continue; }
         bdir="${WORK}/build-${kver}/${name}"
         rm -rf "${bdir}"
         mkdir -p "$(dirname "${bdir}")"
         cp -a "${SRC_DIR[${name}]}" "${bdir}"
         # shellcheck disable=SC2086
-        apply_patches "${name}" "${bdir}" ${patches} || { failures=$((failures + 1)); continue; }
+        apply_patches "${name}" "${bdir}" ${patches} || { fail_mod "${name}" "${kver}" "patch does not apply"; continue; }
         mdir="${bdir}${subdir:+/${subdir}}"
-        [[ -d "${mdir}" ]] || { err "${name}: subdir '${subdir}' not found"; failures=$((failures + 1)); continue; }
+        [[ -d "${mdir}" ]] || { fail_mod "${name}" "${kver}" "subdir '${subdir}' not found"; continue; }
 
         native=0
+        ksrc_link=""
         args=()
         for a in ${margs}; do
-            if [[ "${a}" == "@native" ]]; then native=1; else args+=("${a}"); fi
+            if [[ "${a}" == "@native" ]]; then
+                native=1
+            elif [[ "${a}" == @ksrc=* ]]; then
+                ksrc_link="${a#@ksrc=}"
+            else
+                args+=("${a}")
+            fi
         done
+        if [[ -n "${ksrc_link}" ]]; then
+            [[ "${ksrc_link}" =~ ^[A-Za-z0-9._-]+$ ]] || { fail_mod "${name}" "${kver}" "invalid @ksrc name"; continue; }
+            ln -sfn "${tree}" "${mdir}/${ksrc_link}"
+            info "${name}: ${ksrc_link} -> ${tree##*/}"
+        fi
 
         info "Building ${name} for ${kver} ($([[ ${native} -eq 1 ]] && echo native || echo kbuild))"
         if [[ ${native} -eq 1 ]]; then
@@ -3359,22 +3903,27 @@ for tree in "${KSRC_ROOT}"/*/; do
                 LOCALVERSION="${SIGN}" CC="${CC}" LD="${LD}" M="${mdir}" "${args[@]}" modules
         fi
         rc=$?
+        # find does not follow the @ksrc symlink, so in-tree .ko files of the kernel are not picked up
         mapfile -t kos < <(find "${bdir}" -type f -name '*.ko' 2>/dev/null | sort)
         if [[ ${rc} -ne 0 || ${#kos[@]} -eq 0 ]]; then
-            err "${name}: build failed for ${kver} (rc=${rc}, ${#kos[@]} .ko produced)"
-            failures=$((failures + 1))
+            fail_mod "${name}" "${kver}" "build failed (rc=${rc}, ${#kos[@]} .ko produced)"
             continue
         fi
+
+        bad=0
+        for ko in "${kos[@]}"; do
+            "${STRIP_BIN}" --strip-debug "${ko}" 2>/dev/null || true
+            vm="$(modinfo -F vermagic "${ko}" 2>/dev/null || true)"
+            if [[ -n "${vm}" && "${vm%% *}" != "${kver}" ]]; then
+                fail_mod "${name}" "${kver}" "$(basename "${ko}") vermagic '${vm%% *}' != kernel '${kver}'"
+                bad=1
+            fi
+        done
+        [[ ${bad} -eq 0 ]] || continue
 
         names=()
         for ko in "${kos[@]}"; do
             base="$(basename "${ko}")"
-            "${STRIP_BIN}" --strip-debug "${ko}" 2>/dev/null || true
-            vm="$(modinfo -F vermagic "${ko}" 2>/dev/null || true)"
-            if [[ -n "${vm}" && "${vm%% *}" != "${kver}" ]]; then
-                err "${name}/${base}: vermagic '${vm%% *}' != kernel '${kver}'"
-                failures=$((failures + 1))
-            fi
             install -D -m 0644 "${ko}" "${STAGE}/${kver}/extra/${name}/${base}"
             names+=("${base%.ko}")
         done
@@ -3390,7 +3939,7 @@ done
 
 [[ ${trees_seen} -eq 1 ]] || { err "No compiled kernel tree was found to build against (is delete_source=true?)"; exit 1; }
 if [[ ${failures} -gt 0 ]]; then
-    err "${failures} problem(s) while building external modules."
+    err "${failures} problem(s) while building external modules (see failed.txt)."
     [[ "${EXT_ALLOW_FAIL}" == "true" ]] || exit 1
 fi
 ok "External module build finished."
@@ -3404,7 +3953,7 @@ ok "External module build finished."
 #   4. optional cleanup of the kernel source trees we kept alive for step 1
 #
 # Environment: KERNEL_SIGN, KERNEL_TOOLCHAIN, NEED_EXT_BUILD, NEED_POST, KERNEL_DELETE_SOURCE,
-#   KERNEL_CONFIG_EXTRA, PACKAGED_OUTPUTPATH (set by the OPHUB action), BUILD_ROOT, EXT_ALLOW_FAIL
+#   KERNEL_CONFIG_EXTRA, MODULE_FAILURE, PACKAGED_OUTPUTPATH (set by the OPHUB action), BUILD_ROOT, EXT_ALLOW_FAIL
 #==============================================================================
 set -euo pipefail
 
@@ -3442,9 +3991,15 @@ else
         docker exec \
             -e KSRC_ROOT="${CPATH}/kernel" -e EXT_DIR="${CPATH}/ext" \
             -e SIGN="${sign}" -e TOOLCHAIN="${KERNEL_TOOLCHAIN:-gcc}" \
-            -e EXT_ALLOW_FAIL="${EXT_ALLOW_FAIL:-false}" \
+            -e EXT_ALLOW_FAIL="$([[ "${MODULE_FAILURE:-stop}" == "skip" ]] && echo true || echo false)" \
             "${CONTAINER}" bash "${CPATH}/ext/kernel_modules_build.sh"
         echo "::endgroup::"
+        if [[ -s "${EXT}/failed.txt" ]]; then
+            echo "::warning::Modul gagal dibangun dan DILEWATI (module_failure=skip): $(tr '\n' ' ' <"${EXT}/failed.txt")"
+            if [[ -n "${GITHUB_STEP_SUMMARY:-}" ]]; then
+                { echo "### Modul kernel yang dilewati"; sed 's/^/- /' "${EXT}/failed.txt"; } >>"${GITHUB_STEP_SUMMARY}"
+            fi
+        fi
     fi
 
     # Verify kernel options requested through the config fragment (best effort, warnings only)
@@ -3454,7 +4009,7 @@ else
             ver="$(grep -m1 -oE '^# Linux/arm64 [0-9]+\.[0-9]+' "${tree}.config" | awk '{print $3}')"
             [[ -n "${ver}" ]] || continue
             python3 "${SCRIPT_DIR}/kernel_config.py" verify --config "${tree}.config" --series "${ver}" \
-                --file "${WORKSPACE}/config/kernel/config.fragment" --file "${EXT}/recipes/config.fragment" \
+                --file "${WORKSPACE}/config/kernel/config.fragment" \
                 --spec "${KERNEL_CONFIG_EXTRA:-}" || true
         done
     fi
@@ -3504,18 +4059,12 @@ OUT="${GITHUB_OUTPUT:-/dev/stdout}"
 TMP="${RUNNER_TEMP:-/tmp}"
 
 mkdir -p "${EXT}/src"
-rm -rf "${EXT}/stage" "${EXT}/work" "${EXT}/modules.list" "${EXT}/remove.list"
+rm -rf "${EXT}/stage" "${EXT}/work" "${EXT}/modules.list" "${EXT}/remove.list" "${EXT}/failed.txt" "${EXT}/plan"
 
-#---- recipes (bundles from config/recipes/*.conf) ----------------------------------
-RECIPE_DIR="${EXT}/recipes"
-rm -rf "${RECIPE_DIR}"
-python3 "${SCRIPT_DIR}/recipes.py" expand --kind kernel --names "${RECIPES:-}" \
-    --dir "${WORKSPACE}/config/recipes" --out "${RECIPE_DIR}"
-
-#---- external modules + removal list (order: config file, recipes, workflow input) -----
-python3 "${SCRIPT_DIR}/kernel_ext.py" modules --file "${CFG}/modules.txt" --file "${RECIPE_DIR}/modules.txt" \
+#---- external modules + removal list (order: config file, then workflow input) --------
+python3 "${SCRIPT_DIR}/kernel_ext.py" modules --file "${CFG}/modules.txt" \
     --spec "${KERNEL_MODULES_EXTRA:-}" --out "${EXT}/modules.list"
-python3 "${SCRIPT_DIR}/kernel_ext.py" remove --file "${CFG}/modules-remove.txt" --file "${RECIPE_DIR}/modules-remove.txt" \
+python3 "${SCRIPT_DIR}/kernel_ext.py" remove --file "${CFG}/modules-remove.txt" \
     --spec "${KERNEL_MODULES_REMOVE:-}" --out "${EXT}/remove.list"
 
 while IFS='|' read -r name kind src _rest; do
@@ -3527,16 +4076,17 @@ done <"${EXT}/modules.list"
 
 need_ext_build="false"
 need_post="false"
+ON_FAIL="${MODULE_FAILURE:-stop}"
 if [[ -s "${EXT}/modules.list" ]]; then
-    need_ext_build="true"
-    need_post="true"
     # Patches: download / copy now and test them against the module sources BEFORE the long compile.
-    python3 "${SCRIPT_DIR}/kernel_ext.py" fetch --ext "${EXT}" --workspace "${WORKSPACE}"
+    python3 "${SCRIPT_DIR}/kernel_ext.py" fetch --ext "${EXT}" --workspace "${WORKSPACE}" --on-fail "${ON_FAIL}"
     if [[ "${SKIP_PREFLIGHT:-false}" != "true" ]]; then
         python3 "${SCRIPT_DIR}/kernel_ext.py" preflight --ext "${EXT}" --series "${KERNEL_SERIES:-}" \
-            --workspace "${WORKSPACE}"
+            --workspace "${WORKSPACE}" --on-fail "${ON_FAIL}"
     fi
 fi
+# (in "skip" mode failing modules were dropped from the list above)
+[[ -s "${EXT}/modules.list" ]] && need_ext_build="true" && need_post="true"
 [[ -s "${EXT}/remove.list" ]] && need_post="true"
 if [[ "${KERNEL_PACKAGE:-all}" == "dtbs" && "${need_post}" == "true" ]]; then
     echo "::warning::kernel_package=dtbs builds no modules; external modules / removals are ignored."
@@ -3549,9 +4099,6 @@ frag_file="${CFG}/config.fragment"
 has_frag="false"
 kce="${KERNEL_CONFIG_EXTRA:-}"
 if [[ -n "${kce//[[:space:]]/}" ]]; then has_frag="true"; fi
-if [[ -s "${RECIPE_DIR}/config.fragment" ]] && grep -qE '^\s*([^#[:space:]]|# CONFIG_[A-Za-z0-9_]+ is not set)' "${RECIPE_DIR}/config.fragment"; then
-    has_frag="true"
-fi
 if [[ -f "${frag_file}" ]] && grep -qE '^\s*([^#[:space:]]|# CONFIG_[A-Za-z0-9_]+ is not set)' "${frag_file}"; then
     has_frag="true"
 fi
@@ -3567,7 +4114,7 @@ if [[ "${has_frag}" == "true" ]]; then
         { echo "::error::Config flavor '${CONFIG_FLAVOR}' not found in ${KCFG_REPO}/${KCFG_PATH}"; exit 1; }
     python3 "${SCRIPT_DIR}/kernel_config.py" apply \
         --src "${TMP}/kcfg/${KCFG_PATH}/${CONFIG_FLAVOR}" --dst "${WORKSPACE}/.kernel-config" \
-        --file "${frag_file}" --file "${RECIPE_DIR}/config.fragment" --spec "${KERNEL_CONFIG_EXTRA:-}"
+        --file "${frag_file}" --spec "${KERNEL_CONFIG_EXTRA:-}"
     kernel_config_dir=".kernel-config"
 else
     [[ "${CONFIG_FLAVOR}" != "${KCFG_DEFAULT_FLAVOR:-stable}" ]] && config_flavor_arg="${CONFIG_FLAVOR}"
@@ -3876,12 +4423,12 @@ if __name__ == "__main__":
 #   config     OPHUB compatibility tweaks, compose .config, diy-part2.sh
 #   defconfig  make defconfig + verification of the resolved config
 #   download   make download
-#   collect    copy rootfs.tar.gz / config / manifest into $OUT_DIR
+#   collect    copy <fp>-rootfs.tar.gz / <fp>-config / <fp>-packages.manifest into $OUT_DIR
 #
 # Environment (set by the workflow):
 #   OWRT_DIR OWRT_REPO_URL OWRT_REF OWRT_VERSION OWRT_SERIES_BRANCH OWRT_FEEDS_URL
 #   OWRT_IP USE_CCACHE EXTRA_PACKAGES EXTRA_SOURCES EXTRA_CONFIG UCI_INLINE STRICT_PACKAGES
-#   REPO_SLUG KERNEL_MODE KERNEL_REPO_SLUG OUT_DIR RECIPES
+#   REPO_SLUG KERNEL_MODE KERNEL_REPO_SLUG ROOTFS_FP OUT_DIR
 #==============================================================================
 set -euo pipefail
 
@@ -3903,7 +4450,6 @@ EXTRA_SOURCES="${EXTRA_SOURCES:-}"
 EXTRA_CONFIG="${EXTRA_CONFIG:-}"
 UCI_INLINE="${UCI_INLINE:-}"
 STRICT_PACKAGES="${STRICT_PACKAGES:-false}"
-RECIPES="${RECIPES:-}"
 REPO_SLUG="${REPO_SLUG:-${GITHUB_REPOSITORY:-}}"
 KERNEL_MODE="${KERNEL_MODE:-compile}"
 KERNEL_REPO_SLUG="${KERNEL_REPO_SLUG:-${REPO_SLUG}}"
@@ -3915,20 +4461,6 @@ export OWRT_DIR OWRT_VERSION OWRT_REF
 
 log() { echo -e "[ \033[94mINFO\033[0m ] $*"; }
 fail() { echo "::error::$*"; exit 1; }
-
-# Expand the selected recipes (config/recipes/*.conf) into R_SOURCES / R_PACKAGES / R_CONFIG.
-R_SOURCES=""
-R_PACKAGES=""
-R_CONFIG=""
-expand_recipes() {
-    local out="${RUNNER_TEMP:-/tmp}/recipes-openwrt"
-    rm -rf "${out}"
-    python3 "${SCRIPT_DIR}/recipes.py" expand --kind openwrt --names "${RECIPES}" \
-        --dir "${WORKSPACE}/config/recipes" --out "${out}"
-    R_SOURCES="$(cat "${out}/sources.txt" 2>/dev/null || true)"
-    R_PACKAGES="$(cat "${out}/packages.txt" 2>/dev/null || true)"
-    R_CONFIG="$(cat "${out}/config.txt" 2>/dev/null || true)"
-}
 
 stage_clone() {
     log "Cloning ${OWRT_REPO_URL} @ ${OWRT_REF}"
@@ -3945,9 +4477,8 @@ stage_clone() {
 
 stage_feeds_pre() {
     cd "${OWRT_DIR}"
-    expand_recipes
     python3 "${SCRIPT_DIR}/openwrt_config.py" sources --owrt . \
-        --file "${CFG}/sources.txt" --spec "${R_SOURCES}"$'\n'"${EXTRA_SOURCES}"
+        --file "${CFG}/sources.txt" --spec "${EXTRA_SOURCES}"
     if [[ -f "${CFG}/diy-part1.sh" ]]; then
         log "Running diy-part1.sh"
         bash "${CFG}/diy-part1.sh"
@@ -4035,12 +4566,11 @@ stage_config() {
     git clone --depth=1 -b "${LUCI_AMLOGIC_BRANCH}" "${LUCI_AMLOGIC_URL}" package/luci-app-amlogic
 
     # --- compose minimal .config -----------------------------------------------------
-    expand_recipes
     local version_arg=()
     [[ "${OWRT_VERSION}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] && version_arg=(--version "${OWRT_VERSION}" --feeds-url "${OWRT_FEEDS_URL}")
     python3 "${SCRIPT_DIR}/openwrt_config.py" compose \
         --seed "${CFG}/seed.config" --packages "${CFG}/packages.txt" \
-        --extra-packages "${R_PACKAGES} ${EXTRA_PACKAGES}" --extra-config "${R_CONFIG}"$'\n'"${EXTRA_CONFIG}" \
+        --extra-packages "${EXTRA_PACKAGES}" --extra-config "${EXTRA_CONFIG}" \
         "${version_arg[@]}" --ccache "${USE_CCACHE}" --ccache-dir '$(TOPDIR)/.ccache' \
         --out .config --requested-out "${RUNNER_TEMP:-/tmp}/requested-packages.txt"
 
@@ -4068,18 +4598,16 @@ stage_download() {
 stage_collect() {
     cd "${OWRT_DIR}"
     mkdir -p "${OUT_DIR}"
-    local rootfs
+    local rootfs prefix manifest
+    prefix="${ROOTFS_FP:+${ROOTFS_FP}-}"
     rootfs="$(find bin/targets -type f -name '*-generic-rootfs.tar.gz' | head -n 1)"
     [[ -n "${rootfs}" ]] || fail "rootfs.tar.gz was not produced (see build log)."
-    cp -f "${rootfs}" "${OUT_DIR}/"
-    cp -f .config "${OUT_DIR}/config"
-    local manifest
+    # Names carry the fingerprint so a later run with identical inputs can reuse them (rootfs_cache).
+    cp -f "${rootfs}" "${OUT_DIR}/${prefix}rootfs.tar.gz"
+    cp -f .config "${OUT_DIR}/${prefix}config"
     manifest="$(find bin/targets -type f -name '*.manifest' | head -n 1 || true)"
-    [[ -n "${manifest}" ]] && cp -f "${manifest}" "${OUT_DIR}/packages.manifest"
+    [[ -n "${manifest}" ]] && cp -f "${manifest}" "${OUT_DIR}/${prefix}packages.manifest"
     ls -lh "${OUT_DIR}"
-    if [[ -n "${GITHUB_OUTPUT:-}" ]]; then
-        echo "rootfs_file=$(basename "${rootfs}")" >>"${GITHUB_OUTPUT}"
-    fi
 }
 
 case "${1:-}" in
@@ -4308,6 +4836,15 @@ def cmd_verify(args):
     if args.strict and (dropped or kept):
         die("strict package mode is enabled and some packages could not be honoured.")
     n_pkg = sum(1 for k, v in cfg.items() if k.startswith("CONFIG_PACKAGE_") and v in ("y", "m"))
+    summary = os.environ.get("GITHUB_STEP_SUMMARY")
+    if summary:
+        with open(summary, "a", encoding="utf-8") as fh:
+            fh.write("### Hasil resolusi paket OpenWrt (make defconfig)\n")
+            fh.write(f"- Total simbol paket aktif (termasuk dependensi): **{n_pkg}**\n")
+            fh.write("- Paket yang Anda minta tetapi **gugur** (salah nama / tidak ada di versi ini / dependensi): "
+                     + (", ".join(f"`{d}`" for d in dropped) if dropped else "tidak ada") + "\n")
+            fh.write("- Paket yang diminta dihapus tetapi **tetap ada** (dibutuhkan paket lain): "
+                     + (", ".join(f"`{k}`" for k in kept) if kept else "tidak ada") + "\n")
     print(f"verify: OK | {n_pkg} package symbols enabled | dropped={len(dropped)} kept={len(kept)}")
     ver = cfg.get("CONFIG_VERSION_NUMBER")
     if ver:
@@ -4397,169 +4934,58 @@ def main():
 if __name__ == "__main__":
     main()
 ''',
-    'scripts/recipes.py': r'''#!/usr/bin/env python3
-"""Recipes: reusable bundles in config/recipes/<name>.conf (stdlib only).
+    'scripts/ophub_commits.py': r'''#!/usr/bin/env python3
+"""Record which OPHUB commits this run is built on (stdlib only).
 
-A recipe groups everything one feature needs, so one workflow input (`recipes`) can switch
-it on. Nothing is hidden: every section uses exactly the same syntax as the matching file
-or workflow input, and everything is expanded into the normal channels:
+Workflows call the OPHUB actions at `@main`, so every run uses the newest OPHUB. To make a build
+traceable (and a sudden breakage explainable) the head commit of each OPHUB repository is written to
+the job summary and exposed as the output `commits`.
 
-  [info]            free text, first line = title (printed in the log / job summary)
-  [modules]         config/kernel/modules.txt syntax           (external kernel modules)
-  [module-remove]   config/kernel/modules-remove.txt syntax    (built-in modules to delete)
-  [kernel-config]   config/kernel/config.fragment syntax       (kernel .config changes)
-  [sources]         config/openwrt/sources.txt syntax          (feed / pkg git sources)
-  [packages]        config/openwrt/packages.txt syntax         (packages to add / remove)
-  [openwrt-config]  raw OpenWrt .config lines
-  [notes]           free text shown in the log (what the recipe assumes, what to verify)
-
-Sub-commands
-  expand   --kind kernel|openwrt --names a,b --dir config/recipes --out DIR
-  check    --names a,b --dir config/recipes
-  has-kernel --names a,b --dir config/recipes     (exit 0 when a recipe touches the kernel)
-  list     --dir config/recipes
+    ophub_commits.py owner/repo [owner/repo ...]  [--extra-url URL[@branch]]
+Env: OPHUB_BASE_URL (default https://github.com/) allows tests with local repositories.
 """
-import argparse
 import os
-import re
+import subprocess
 import sys
 
-SECTIONS = ("info", "modules", "module-remove", "kernel-config", "sources", "packages",
-            "openwrt-config", "notes")
-KERNEL_SECTIONS = ("modules", "module-remove", "kernel-config")
-OUTPUTS = {
-    "kernel": {"modules": "modules.txt", "module-remove": "modules-remove.txt",
-               "kernel-config": "config.fragment"},
-    "openwrt": {"sources": "sources.txt", "packages": "packages.txt", "openwrt-config": "config.txt"},
-}
-NAME_RE = re.compile(r"^[a-z0-9][a-z0-9._-]*$")
-TEXT_SECTIONS = ("info", "notes")
 
-
-def die(msg):
-    print(f"::error::{msg}", file=sys.stderr)
-    sys.exit(1)
-
-
-def split_names(text):
-    names = []
-    for n in re.split(r"[\s,;]+", text or ""):
-        if not n:
-            continue
-        if not NAME_RE.match(n):
-            die(f"Invalid recipe name {n!r} (lowercase letters, digits, . _ -)")
-        if n not in names:
-            names.append(n)
-    return names
-
-
-def available(directory):
-    if not os.path.isdir(directory):
-        return []
-    return sorted(f[:-5] for f in os.listdir(directory) if f.endswith(".conf"))
-
-
-def load(directory, name):
-    path = os.path.join(directory, name + ".conf")
-    if not os.path.isfile(path):
-        have = ", ".join(available(directory)) or "(none)"
-        die(f"Recipe '{name}' not found in {directory}. Available: {have}")
-    secs = {s: [] for s in SECTIONS}
-    cur = None
-    with open(path, encoding="utf-8") as fh:
-        for n, raw in enumerate(fh, 1):
-            line = raw.rstrip("\n")
-            m = re.match(r"^\[([A-Za-z-]+)\]\s*$", line)
-            if m:
-                cur = m.group(1).lower()
-                if cur not in secs:
-                    die(f"{path}:{n}: unknown section [{cur}] (allowed: {', '.join(SECTIONS)})")
-                continue
-            if not line.strip() or line.lstrip().startswith("#"):
-                continue
-            if cur is None:
-                die(f"{path}:{n}: content before the first [section]")
-            secs[cur].append(line.strip() if cur in TEXT_SECTIONS else line.rstrip())
-    return secs
-
-
-def has_kernel_parts(secs):
-    return any(secs[s] for s in KERNEL_SECTIONS)
-
-
-def cmd_expand(args):
-    names = split_names(args.names)
-    os.makedirs(args.out, exist_ok=True)
-    chunks = {fn: [] for fn in OUTPUTS[args.kind].values()}
-    notes = []
-    for name in names:
-        secs = load(args.dir, name)
-        for sec, fn in OUTPUTS[args.kind].items():
-            if secs[sec]:
-                chunks[fn].append(f"# --- recipe: {name} [{sec}]")
-                chunks[fn].extend(secs[sec])
-        title = secs["info"][0] if secs["info"] else name
-        notes.append((name, title, secs["info"][1:], secs["notes"], has_kernel_parts(secs)))
-    for fn, lines in chunks.items():
-        with open(os.path.join(args.out, fn), "w", encoding="utf-8") as fh:
-            fh.write("\n".join(lines) + ("\n" if lines else ""))
-    if not names:
-        print(f"recipes[{args.kind}]: none selected")
-        return
-    print(f"recipes[{args.kind}]: " + ", ".join(names))
-    summary = os.environ.get("GITHUB_STEP_SUMMARY")
-    md = ["### Recipes in use"] if summary else []
-    for name, title, extra, nts, _k in notes:
-        print(f"  * {name}: {title}")
-        for ln in extra + nts:
-            print(f"      {ln}")
-        if summary:
-            md.append(f"- **{name}** - {title}")
-            md.extend(f"  - {ln}" for ln in extra + nts)
-    if summary and args.kind == "openwrt":  # print once per run: the OpenWrt/rootfs side
-        with open(summary, "a", encoding="utf-8") as fh:
-            fh.write("\n".join(md) + "\n")
-
-
-def cmd_check(args):
-    names = split_names(args.names)
-    for n in names:
-        load(args.dir, n)
-    print("recipes: OK" + (": " + ", ".join(names) if names else " (none selected)"))
-
-
-def cmd_has_kernel(args):
-    for n in split_names(args.names):
-        if has_kernel_parts(load(args.dir, n)):
-            sys.exit(0)
-    sys.exit(1)
-
-
-def cmd_list(args):
-    for n in available(args.dir):
-        secs = load(args.dir, n)
-        print(f"{n}: {secs['info'][0] if secs['info'] else ''}")
+def head_sha(url, branch="main"):
+    try:
+        out = subprocess.run(["git", "ls-remote", url, f"refs/heads/{branch}"], check=True,
+                             capture_output=True, text=True, timeout=90).stdout
+        return out.split()[0] if out.strip() else "unknown"
+    except Exception:  # noqa: BLE001
+        return "unknown"
 
 
 def main():
-    ap = argparse.ArgumentParser()
-    sub = ap.add_subparsers(dest="cmd", required=True)
-    e = sub.add_parser("expand")
-    e.add_argument("--kind", required=True, choices=sorted(OUTPUTS))
-    e.add_argument("--names", default="")
-    e.add_argument("--dir", required=True)
-    e.add_argument("--out", required=True)
-    e.set_defaults(fn=cmd_expand)
-    for nm, fn in (("check", cmd_check), ("has-kernel", cmd_has_kernel)):
-        c = sub.add_parser(nm)
-        c.add_argument("--names", default="")
-        c.add_argument("--dir", required=True)
-        c.set_defaults(fn=fn)
-    l = sub.add_parser("list")
-    l.add_argument("--dir", required=True)
-    l.set_defaults(fn=cmd_list)
-    args = ap.parse_args()
-    args.fn(args)
+    args = sys.argv[1:]
+    extra = []
+    while "--extra-url" in args:
+        i = args.index("--extra-url")
+        extra.append(args[i + 1])
+        del args[i:i + 2]
+    base = os.environ.get("OPHUB_BASE_URL", "https://github.com/")
+    rows = []
+    for slug in args:
+        rows.append((slug, "main", head_sha(base + slug + ("" if base.startswith("file") else ".git"))))
+    for item in extra:
+        url, _, br = item.partition("@")
+        slug = url.rstrip("/").removesuffix(".git").split("github.com/")[-1]
+        rows.append((slug, br or "main", head_sha(url, br or "main")))
+    line = "; ".join(f"{slug}@{sha[:7]}" for slug, _b, sha in rows)
+    print("OPHUB commits used by this run: " + line)
+    out = os.environ.get("GITHUB_OUTPUT")
+    if out:
+        with open(out, "a", encoding="utf-8") as fh:
+            fh.write(f"commits={line}\n")
+    summary = os.environ.get("GITHUB_STEP_SUMMARY")
+    if summary:
+        with open(summary, "a", encoding="utf-8") as fh:
+            fh.write("### Commit OPHUB yang dipakai\n")
+            fh.write("(workflow memakai `@main`; catat ini bila build tiba-tiba berubah/rusak)\n")
+            for slug, br, sha in rows:
+                fh.write(f"- `{slug}` ({br}): `{sha}`\n")
 
 
 if __name__ == "__main__":
@@ -4611,6 +5037,32 @@ def ls_remote(pattern):
         if len(parts) == 2:
             refs.append(parts[1])
     return refs
+
+
+def ref_sha(name, kind):
+    """Commit SHA of a tag (peeled) or branch head."""
+    tags_file = os.environ.get("OPENWRT_TAGS_FILE")
+    if tags_file:
+        with open(tags_file, encoding="utf-8") as fh:
+            lines = fh.read().splitlines()
+    else:
+        pat = f"refs/{'tags' if kind == 'tag' else 'heads'}/{name}*"
+        try:
+            lines = subprocess.run(["git", "ls-remote", REPO, pat], check=True, capture_output=True,
+                                   text=True, timeout=120).stdout.splitlines()
+        except Exception as exc:  # noqa: BLE001
+            die(f"git ls-remote failed for {REPO}: {exc}")
+    direct = peeled = ""
+    prefix = "refs/tags/" if kind == "tag" else "refs/heads/"
+    for line in lines:
+        parts = line.split()
+        if len(parts) != 2:
+            continue
+        if parts[1] == prefix + name:
+            direct = parts[0]
+        elif parts[1] == prefix + name + "^{}":
+            peeled = parts[0]
+    return peeled or direct
 
 
 def stable_tags():
@@ -4668,7 +5120,7 @@ def resolve(selector, custom):
                 hint = " Available in that series: " + ", ".join("v%d.%d.%d" % t for t in near[-5:])
         die(f"Ref '{sel}' was not found as a tag or branch in {REPO}.{hint}")
 
-    out = {"ref": sel, "ref_type": kind, "repo_url": REPO}
+    out = {"ref": sel, "ref_type": kind, "repo_url": REPO, "sha": ref_sha(sel, kind)}
     m = TAG_RE.match(sel)
     b = BRANCH_RE.match(sel)
     if kind == "tag" and m:
@@ -4698,6 +5150,207 @@ def main():
         with open(target, "a", encoding="utf-8") as fh:
             fh.write("\n".join(lines) + "\n")
     print("\n".join(lines))
+
+
+if __name__ == "__main__":
+    main()
+''',
+    'scripts/rootfs_cache.py': r'''#!/usr/bin/env python3
+"""Rootfs reuse: fingerprint of everything that influences the OpenWrt rootfs (stdlib only).
+
+The built rootfs.tar.gz is stored in the Release tagged `rootfs_cache` as `<fp>-rootfs.tar.gz`
+(+ `<fp>-config`, `<fp>-packages.manifest`). When a new run computes the same
+fingerprint, the 3-5 hour OpenWrt build is skipped and the stored rootfs is used.
+
+What is in the fingerprint (change any of it => rebuild):
+  * OpenWrt ref + the exact commit it points to
+  * config/openwrt/{seed.config,packages.txt,sources.txt,diy-part1.sh,diy-part2.sh} and files/**
+  * workflow inputs: extra_packages, extra_sources, extra_config, uci_defaults_inline, openwrt_ip
+  * what is baked into the image: repository slug, whether kernel_mode=ophub, OPHUB constants
+  * HEAD commit of luci-app-amlogic and of every third-party feed/package source
+  * the build logic itself (scripts/openwrt-build.sh, openwrt_config.py) and FORMAT
+NOT covered (use rootfs_reuse=rebuild): upstream OpenWrt feeds moving while the ref stays the same.
+
+Sub-commands: fingerprint | lookup | prune
+"""
+import argparse
+import hashlib
+import json
+import os
+import re
+import subprocess
+import sys
+
+FORMAT = "1"
+CACHE_TAG = "rootfs_cache"
+FP_RE = re.compile(r"^([0-9a-f]{16})[-.]")
+
+
+def read(path):
+    try:
+        with open(path, "rb") as fh:
+            return fh.read()
+    except OSError:
+        return b""
+
+
+def sha(data):
+    if isinstance(data, str):
+        data = data.encode("utf-8")
+    return hashlib.sha256(data).hexdigest()
+
+
+def tree_hash(root):
+    """Hash of config/openwrt/files, mirroring the overlay rules (no *.sample / README* / .gitkeep)."""
+    items = []
+    for dirpath, dirs, files in os.walk(root):
+        dirs.sort()
+        for f in sorted(files):
+            if f.endswith(".sample") or f.startswith("README") or f == ".gitkeep":
+                continue
+            full = os.path.join(dirpath, f)
+            rel = os.path.relpath(full, root).replace(os.sep, "/")
+            mode = os.stat(full).st_mode & 0o111
+            items.append(f"{rel}:{mode}:{sha(read(full))}")
+    return sha("\n".join(items))
+
+
+def ls_remote_sha(url, ref, offline):
+    if offline:
+        return "offline"
+    cmd = ["git", "ls-remote", url] + ([f"refs/heads/{ref}", f"refs/tags/{ref}"] if ref else ["HEAD"])
+    try:
+        out = subprocess.run(cmd, check=True, capture_output=True, text=True, timeout=90).stdout
+    except Exception:  # noqa: BLE001
+        return "unresolved"
+    line = out.splitlines()[0] if out.strip() else ""
+    return line.split()[0] if line else "unresolved"
+
+
+def parse_sources(*texts):
+    entries = []
+    for text in texts:
+        for line in re.split(r"[\n;]+", text or ""):
+            line = re.sub(r"(^|\s)#.*$", "", line).strip()
+            parts = line.split()
+            if len(parts) >= 3 and parts[0] in ("feed", "pkg"):
+                entries.append((parts[0], parts[1], parts[2], parts[3] if len(parts) > 3 else ""))
+    return entries
+
+
+def load_env_file(path):
+    env = {}
+    for line in read(path).decode("utf-8", "replace").splitlines():
+        m = re.match(r"^([A-Z0-9_]+)='(.*)'\s*$", line.strip())
+        if m:
+            env[m.group(1)] = m.group(2)
+    return env
+
+
+def cmd_fingerprint(args):
+    ws = args.workspace
+    cfg = os.path.join(ws, "config", "openwrt")
+    up = load_env_file(os.path.join(ws, "scripts", "ophub-upstream.env"))
+    env = os.environ
+    parts = {
+        "format": FORMAT,
+        "ref": f"{env.get('OWRT_REF', '')}@{env.get('OWRT_SHA', '')}",
+        "seed": sha(read(os.path.join(cfg, "seed.config"))),
+        "packages": sha(read(os.path.join(cfg, "packages.txt"))),
+        "sources_file": sha(read(os.path.join(cfg, "sources.txt"))),
+        "diy1": sha(read(os.path.join(cfg, "diy-part1.sh"))),
+        "diy2": sha(read(os.path.join(cfg, "diy-part2.sh"))),
+        "files": tree_hash(os.path.join(cfg, "files")),
+        "in_packages": sha(env.get("EXTRA_PACKAGES", "")),
+        "in_sources": sha(env.get("EXTRA_SOURCES", "")),
+        "in_config": sha(env.get("EXTRA_CONFIG", "")),
+        "in_uci": sha(env.get("UCI_INLINE", "")),
+        "ip": env.get("OWRT_IP", ""),
+        "baked": f"{env.get('REPO_SLUG', '')}|ophub={env.get('KERNEL_MODE', '') == 'ophub'}",
+        "ophub_env": sha("\n".join(f"{k}={v}" for k, v in sorted(up.items()))),
+        "logic": sha(read(os.path.join(ws, "scripts", "openwrt-build.sh")) +
+                     read(os.path.join(ws, "scripts", "openwrt_config.py"))),
+    }
+    luci_url, luci_branch = up.get("LUCI_AMLOGIC_URL", ""), up.get("LUCI_AMLOGIC_BRANCH", "main")
+    parts["luci_app_amlogic"] = ls_remote_sha(luci_url, luci_branch, args.offline) if luci_url else "none"
+    srcs = parse_sources(read(os.path.join(cfg, "sources.txt")).decode("utf-8", "replace"),
+                         env.get("EXTRA_SOURCES", ""))
+    for kind, name, url, branch in srcs:
+        parts[f"src:{kind}:{name}"] = f"{url}@{branch}={ls_remote_sha(url, branch, args.offline)}"
+    fp = sha(json.dumps(parts, sort_keys=True))[:16]
+    print(f"rootfs fingerprint: {fp}")
+    for k in sorted(parts):
+        print(f"  {k:22s} {str(parts[k])[:72]}")
+    if args.parts_out:
+        with open(args.parts_out, "w", encoding="utf-8") as fh:
+            json.dump({"fingerprint": fp, "parts": parts}, fh, indent=2, sort_keys=True)
+    out = os.environ.get("GITHUB_OUTPUT")
+    if out:
+        with open(out, "a", encoding="utf-8") as fh:
+            fh.write(f"fp={fp}\n")
+
+
+def gh_assets():
+    """Assets of the cache release: list of dicts (id, name, created_at); [] when no release."""
+    repo = os.environ.get("GH_REPO", "")
+    cmd = ["gh", "api", f"repos/{repo}/releases/tags/{CACHE_TAG}"] if repo else ["gh", "api", "--help"]
+    res = subprocess.run(cmd, capture_output=True, text=True)
+    if res.returncode != 0:
+        return []
+    try:
+        return json.loads(res.stdout).get("assets", [])
+    except ValueError:
+        return []
+
+
+def cmd_lookup(args):
+    names = {a["name"] for a in gh_assets()}
+    hit = f"{args.fp}-rootfs.tar.gz" in names
+    print(f"rootfs cache: {'HIT' if hit else 'miss'} for {args.fp}")
+    out = os.environ.get("GITHUB_OUTPUT")
+    if out:
+        with open(out, "a", encoding="utf-8") as fh:
+            fh.write(f"cached={'true' if hit else 'false'}\n")
+
+
+def cmd_prune(args):
+    assets = gh_assets()
+    groups = {}
+    for a in assets:
+        m = FP_RE.match(a["name"])
+        if m:
+            g = groups.setdefault(m.group(1), {"newest": "", "assets": []})
+            g["assets"].append(a)
+            g["newest"] = max(g["newest"], a.get("created_at", ""))
+    ordered = sorted(groups.items(), key=lambda kv: kv[1]["newest"], reverse=True)
+    drop = ordered[args.keep:]
+    repo = os.environ.get("GH_REPO", "")
+    for fp, g in drop:
+        for a in g["assets"]:
+            print(f"prune: deleting {a['name']}")
+            if not args.dry_run:
+                subprocess.run(["gh", "api", "-X", "DELETE", f"repos/{repo}/releases/assets/{a['id']}"],
+                               capture_output=True, text=True)
+    print(f"prune: kept {min(len(ordered), args.keep)} rootfs build(s), removed {len(drop)}")
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    f = sub.add_parser("fingerprint")
+    f.add_argument("--workspace", default=os.environ.get("GITHUB_WORKSPACE", "."))
+    f.add_argument("--offline", action="store_true", help="do not query remotes (tests)")
+    f.add_argument("--parts-out", default="")
+    f.set_defaults(fn=cmd_fingerprint)
+    l = sub.add_parser("lookup")
+    l.add_argument("--fp", required=True)
+    l.set_defaults(fn=cmd_lookup)
+    p = sub.add_parser("prune")
+    p.add_argument("--keep", type=int, default=5)
+    p.add_argument("--dry-run", action="store_true")
+    p.set_defaults(fn=cmd_prune)
+    args = ap.parse_args()
+    args.fn(args)
 
 
 if __name__ == "__main__":

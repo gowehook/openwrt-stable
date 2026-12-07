@@ -29,18 +29,12 @@ OUT="${GITHUB_OUTPUT:-/dev/stdout}"
 TMP="${RUNNER_TEMP:-/tmp}"
 
 mkdir -p "${EXT}/src"
-rm -rf "${EXT}/stage" "${EXT}/work" "${EXT}/modules.list" "${EXT}/remove.list"
+rm -rf "${EXT}/stage" "${EXT}/work" "${EXT}/modules.list" "${EXT}/remove.list" "${EXT}/failed.txt" "${EXT}/plan"
 
-#---- recipes (bundles from config/recipes/*.conf) ----------------------------------
-RECIPE_DIR="${EXT}/recipes"
-rm -rf "${RECIPE_DIR}"
-python3 "${SCRIPT_DIR}/recipes.py" expand --kind kernel --names "${RECIPES:-}" \
-    --dir "${WORKSPACE}/config/recipes" --out "${RECIPE_DIR}"
-
-#---- external modules + removal list (order: config file, recipes, workflow input) -----
-python3 "${SCRIPT_DIR}/kernel_ext.py" modules --file "${CFG}/modules.txt" --file "${RECIPE_DIR}/modules.txt" \
+#---- external modules + removal list (order: config file, then workflow input) --------
+python3 "${SCRIPT_DIR}/kernel_ext.py" modules --file "${CFG}/modules.txt" \
     --spec "${KERNEL_MODULES_EXTRA:-}" --out "${EXT}/modules.list"
-python3 "${SCRIPT_DIR}/kernel_ext.py" remove --file "${CFG}/modules-remove.txt" --file "${RECIPE_DIR}/modules-remove.txt" \
+python3 "${SCRIPT_DIR}/kernel_ext.py" remove --file "${CFG}/modules-remove.txt" \
     --spec "${KERNEL_MODULES_REMOVE:-}" --out "${EXT}/remove.list"
 
 while IFS='|' read -r name kind src _rest; do
@@ -52,16 +46,17 @@ done <"${EXT}/modules.list"
 
 need_ext_build="false"
 need_post="false"
+ON_FAIL="${MODULE_FAILURE:-stop}"
 if [[ -s "${EXT}/modules.list" ]]; then
-    need_ext_build="true"
-    need_post="true"
     # Patches: download / copy now and test them against the module sources BEFORE the long compile.
-    python3 "${SCRIPT_DIR}/kernel_ext.py" fetch --ext "${EXT}" --workspace "${WORKSPACE}"
+    python3 "${SCRIPT_DIR}/kernel_ext.py" fetch --ext "${EXT}" --workspace "${WORKSPACE}" --on-fail "${ON_FAIL}"
     if [[ "${SKIP_PREFLIGHT:-false}" != "true" ]]; then
         python3 "${SCRIPT_DIR}/kernel_ext.py" preflight --ext "${EXT}" --series "${KERNEL_SERIES:-}" \
-            --workspace "${WORKSPACE}"
+            --workspace "${WORKSPACE}" --on-fail "${ON_FAIL}"
     fi
 fi
+# (in "skip" mode failing modules were dropped from the list above)
+[[ -s "${EXT}/modules.list" ]] && need_ext_build="true" && need_post="true"
 [[ -s "${EXT}/remove.list" ]] && need_post="true"
 if [[ "${KERNEL_PACKAGE:-all}" == "dtbs" && "${need_post}" == "true" ]]; then
     echo "::warning::kernel_package=dtbs builds no modules; external modules / removals are ignored."
@@ -74,9 +69,6 @@ frag_file="${CFG}/config.fragment"
 has_frag="false"
 kce="${KERNEL_CONFIG_EXTRA:-}"
 if [[ -n "${kce//[[:space:]]/}" ]]; then has_frag="true"; fi
-if [[ -s "${RECIPE_DIR}/config.fragment" ]] && grep -qE '^\s*([^#[:space:]]|# CONFIG_[A-Za-z0-9_]+ is not set)' "${RECIPE_DIR}/config.fragment"; then
-    has_frag="true"
-fi
 if [[ -f "${frag_file}" ]] && grep -qE '^\s*([^#[:space:]]|# CONFIG_[A-Za-z0-9_]+ is not set)' "${frag_file}"; then
     has_frag="true"
 fi
@@ -92,7 +84,7 @@ if [[ "${has_frag}" == "true" ]]; then
         { echo "::error::Config flavor '${CONFIG_FLAVOR}' not found in ${KCFG_REPO}/${KCFG_PATH}"; exit 1; }
     python3 "${SCRIPT_DIR}/kernel_config.py" apply \
         --src "${TMP}/kcfg/${KCFG_PATH}/${CONFIG_FLAVOR}" --dst "${WORKSPACE}/.kernel-config" \
-        --file "${frag_file}" --file "${RECIPE_DIR}/config.fragment" --spec "${KERNEL_CONFIG_EXTRA:-}"
+        --file "${frag_file}" --spec "${KERNEL_CONFIG_EXTRA:-}"
     kernel_config_dir=".kernel-config"
 else
     [[ "${CONFIG_FLAVOR}" != "${KCFG_DEFAULT_FLAVOR:-stable}" ]] && config_flavor_arg="${CONFIG_FLAVOR}"

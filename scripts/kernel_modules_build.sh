@@ -12,9 +12,10 @@
 #   SIGN        kernel signature used for compile, e.g. -custom
 #   TOOLCHAIN   gcc | gcc-15.3 | clang  (same value passed to the OPHUB compile)
 #   JOBS        parallel jobs (default: nproc)
-#   EXT_ALLOW_FAIL  true -> keep going when a module fails (default false)
+#   EXT_ALLOW_FAIL  true -> a failing module is skipped and listed in failed.txt (default false = abort)
 #
-# modules.list line: name|type|source|ref|subdir|make_args|autoload
+# plan line (per kernel tree): name|type|source|ref|subdir|make_args|autoload|patchfiles
+# make_args tokens: @native (use the project's own Makefile)  @ksrc=NAME (symlink NAME -> kernel tree)
 #==============================================================================
 set -uo pipefail
 
@@ -33,6 +34,12 @@ failures=0
 info() { echo -e "[ \033[94mINFO\033[0m ] $*"; }
 ok() { echo -e "[ \033[92mOK\033[0m ] $*"; }
 err() { echo -e "[ \033[91mERROR\033[0m ] $*"; }
+# fail_mod <module> <kernel> <reason>: count + remember (the host prints failed.txt in "skip" mode)
+fail_mod() {
+    err "$1 ($2): $3"
+    failures=$((failures + 1))
+    echo "$1 [kernel $2]: $3" >>"${EXT_DIR}/failed.txt"
+}
 
 [[ -s "${LIST}" ]] || { info "No external modules requested."; exit 0; }
 command -v make >/dev/null || { err "make not found"; exit 1; }
@@ -136,21 +143,33 @@ for tree in "${KSRC_ROOT}"/*/; do
 
     while IFS='|' read -r -u 3 name kind src ref subdir margs auto patches; do
         [[ -n "${name}" ]] || continue
-        ensure_src "${name}" "${kind}" "${src}" "${ref}" || { failures=$((failures + 1)); continue; }
+        ensure_src "${name}" "${kind}" "${src}" "${ref}" || { fail_mod "${name}" "${kver}" "source cannot be fetched"; continue; }
         bdir="${WORK}/build-${kver}/${name}"
         rm -rf "${bdir}"
         mkdir -p "$(dirname "${bdir}")"
         cp -a "${SRC_DIR[${name}]}" "${bdir}"
         # shellcheck disable=SC2086
-        apply_patches "${name}" "${bdir}" ${patches} || { failures=$((failures + 1)); continue; }
+        apply_patches "${name}" "${bdir}" ${patches} || { fail_mod "${name}" "${kver}" "patch does not apply"; continue; }
         mdir="${bdir}${subdir:+/${subdir}}"
-        [[ -d "${mdir}" ]] || { err "${name}: subdir '${subdir}' not found"; failures=$((failures + 1)); continue; }
+        [[ -d "${mdir}" ]] || { fail_mod "${name}" "${kver}" "subdir '${subdir}' not found"; continue; }
 
         native=0
+        ksrc_link=""
         args=()
         for a in ${margs}; do
-            if [[ "${a}" == "@native" ]]; then native=1; else args+=("${a}"); fi
+            if [[ "${a}" == "@native" ]]; then
+                native=1
+            elif [[ "${a}" == @ksrc=* ]]; then
+                ksrc_link="${a#@ksrc=}"
+            else
+                args+=("${a}")
+            fi
         done
+        if [[ -n "${ksrc_link}" ]]; then
+            [[ "${ksrc_link}" =~ ^[A-Za-z0-9._-]+$ ]] || { fail_mod "${name}" "${kver}" "invalid @ksrc name"; continue; }
+            ln -sfn "${tree}" "${mdir}/${ksrc_link}"
+            info "${name}: ${ksrc_link} -> ${tree##*/}"
+        fi
 
         info "Building ${name} for ${kver} ($([[ ${native} -eq 1 ]] && echo native || echo kbuild))"
         if [[ ${native} -eq 1 ]]; then
@@ -162,22 +181,27 @@ for tree in "${KSRC_ROOT}"/*/; do
                 LOCALVERSION="${SIGN}" CC="${CC}" LD="${LD}" M="${mdir}" "${args[@]}" modules
         fi
         rc=$?
+        # find does not follow the @ksrc symlink, so in-tree .ko files of the kernel are not picked up
         mapfile -t kos < <(find "${bdir}" -type f -name '*.ko' 2>/dev/null | sort)
         if [[ ${rc} -ne 0 || ${#kos[@]} -eq 0 ]]; then
-            err "${name}: build failed for ${kver} (rc=${rc}, ${#kos[@]} .ko produced)"
-            failures=$((failures + 1))
+            fail_mod "${name}" "${kver}" "build failed (rc=${rc}, ${#kos[@]} .ko produced)"
             continue
         fi
+
+        bad=0
+        for ko in "${kos[@]}"; do
+            "${STRIP_BIN}" --strip-debug "${ko}" 2>/dev/null || true
+            vm="$(modinfo -F vermagic "${ko}" 2>/dev/null || true)"
+            if [[ -n "${vm}" && "${vm%% *}" != "${kver}" ]]; then
+                fail_mod "${name}" "${kver}" "$(basename "${ko}") vermagic '${vm%% *}' != kernel '${kver}'"
+                bad=1
+            fi
+        done
+        [[ ${bad} -eq 0 ]] || continue
 
         names=()
         for ko in "${kos[@]}"; do
             base="$(basename "${ko}")"
-            "${STRIP_BIN}" --strip-debug "${ko}" 2>/dev/null || true
-            vm="$(modinfo -F vermagic "${ko}" 2>/dev/null || true)"
-            if [[ -n "${vm}" && "${vm%% *}" != "${kver}" ]]; then
-                err "${name}/${base}: vermagic '${vm%% *}' != kernel '${kver}'"
-                failures=$((failures + 1))
-            fi
             install -D -m 0644 "${ko}" "${STAGE}/${kver}/extra/${name}/${base}"
             names+=("${base%.ko}")
         done
@@ -193,7 +217,7 @@ done
 
 [[ ${trees_seen} -eq 1 ]] || { err "No compiled kernel tree was found to build against (is delete_source=true?)"; exit 1; }
 if [[ ${failures} -gt 0 ]]; then
-    err "${failures} problem(s) while building external modules."
+    err "${failures} problem(s) while building external modules (see failed.txt)."
     [[ "${EXT_ALLOW_FAIL}" == "true" ]] || exit 1
 fi
 ok "External module build finished."
