@@ -1,0 +1,214 @@
+name: Build OPHUB kernel (customised)
+description: >-
+  Compile an OPHUB kernel with the official OPHUB action, then apply customisations:
+  kernel config fragment, custom patches, external (out-of-tree) modules, module removal
+  and a custom signature. Expects /builder to be mounted (see prepare-runner, kind=kernel).
+  The ccache is restored before and saved after the compile EVEN WHEN THE JOB FAILS (rolling key,
+  older entries pruned), so a failed run (e.g. a broken external module after a 3 hour compile)
+  is cheap to repeat. Logs of failed external modules are uploaded as an artifact.
+
+inputs:
+  kernel_version:
+    description: "Kernel series, e.g. 6.12.y"
+    required: true
+  kernel_source:
+    description: "Kernel source owner (unifreq / ophub) or owner/repo@branch"
+    default: "ophub"
+  kernel_auto:
+    description: "Auto use the latest kernel"
+    default: "true"
+  delete_source:
+    description: "Delete source after compilation"
+    default: "true"
+  kernel_package:
+    description: "Compile package list (all / dtbs)"
+    default: "all"
+  kernel_toolchain:
+    description: "Compilation toolchain (gcc / clang / gcc-X.Y)"
+    default: "gcc"
+  ccache_clear:
+    description: "Clear ccache before compiling"
+    default: "false"
+  docker_image:
+    description: "Armbian docker image flavour (resolute / noble / ...)"
+    default: "resolute"
+  kernel_sign:
+    description: "Kernel custom signature (suffix of uname -r), e.g. -custom"
+    default: "-custom"
+  config_flavor:
+    description: "OPHUB kernel config flavor (stable / rk3588 / rk35xx / h6 ...)"
+    default: "stable"
+  compress_format:
+    description: "initrd compression format (gzip / lzma / xz / zstd / lz4); empty = OPHUB default"
+    default: ""
+  kernel_config_extra:
+    description: "Extra kernel config fragment (see config/kernel/config.fragment)"
+    default: ""
+  kernel_modules_extra:
+    description: "Extra external modules (see config/kernel/modules.txt), ';' separated"
+    default: ""
+  kernel_modules_remove:
+    description: "Modules to remove (names or globs)"
+    default: ""
+  module_failure:
+    description: "stop = a failing external module fails the job; skip = skip that module, report it, keep the kernel"
+    default: "stop"
+  use_patches:
+    description: "Apply patches from config/kernel/patches (when any *.patch exists)"
+    default: "true"
+  github_token:
+    description: "Token used to read the kernel source commit hash (API rate limit)"
+    required: true
+
+outputs:
+  output_path:
+    description: "Directory with the kernel tarballs"
+    value: ${{ steps.result.outputs.output_path }}
+  versions:
+    description: "Compiled kernel versions joined with _ (e.g. 6.12.58_6.18.2)"
+    value: ${{ steps.result.outputs.versions }}
+
+runs:
+  using: composite
+  steps:
+    - name: Get kernel source commit hash
+      id: kernelhash
+      shell: bash
+      env:
+        KERNEL_SOURCE: ${{ inputs.kernel_source }}
+        KERNEL_VERSION: ${{ inputs.kernel_version }}
+        GH_TOKEN: ${{ inputs.github_token }}
+      run: |
+        owner="${KERNEL_SOURCE%%@*}"
+        owner="${owner%%/*}"
+        api_url="https://api.github.com/repos/${owner}/linux-${KERNEL_VERSION}/git/ref/heads/main"
+        source_hash=$(curl -fsSL -m 20 \
+            -H "Accept: application/vnd.github+json" \
+            -H "Authorization: Bearer ${GH_TOKEN}" \
+            "${api_url}" | jq -r '.object.sha' 2>/dev/null || true)
+        [[ -z "${source_hash}" || "${source_hash}" == "null" ]] && source_hash="${GITHUB_SHA}"
+        echo "source_hash=${source_hash}" >> "${GITHUB_ENV}"
+
+    # Rolling ccache: every run saves a NEW entry (unique key) and restores the newest one that
+    # matches the prefix. A plain actions/cache would skip the save when the job fails -- exactly
+    # when the 3 hour compile result is most valuable.
+    - name: Compute ccache keys
+      shell: bash
+      env:
+        TOOLCHAIN: ${{ inputs.kernel_toolchain }}
+        SERIES: ${{ inputs.kernel_version }}
+      run: |
+        prefix="kernel-${TOOLCHAIN}-${SERIES}-"
+        {
+          echo "ccache_prefix=${prefix}"
+          echo "ccache_hash_prefix=${prefix}${source_hash}-"
+          echo "ccache_key=${prefix}${source_hash}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+        } >> "${GITHUB_ENV}"
+
+    - name: Restore ccache
+      id: ccache
+      if: ${{ inputs.ccache_clear != 'true' }}
+      uses: actions/cache/restore@v5
+      with:
+        path: /builder/ccache
+        key: ${{ env.ccache_key }}
+        restore-keys: |
+          ${{ env.ccache_hash_prefix }}
+          ${{ env.ccache_prefix }}
+
+    - name: Prepare customisations (config, patches, external modules)
+      id: prep
+      shell: bash
+      env:
+        WORKSPACE: ${{ github.workspace }}
+        BUILD_ROOT: /builder
+        CONFIG_FLAVOR: ${{ inputs.config_flavor }}
+        KERNEL_CONFIG_EXTRA: ${{ inputs.kernel_config_extra }}
+        KERNEL_MODULES_EXTRA: ${{ inputs.kernel_modules_extra }}
+        KERNEL_MODULES_REMOVE: ${{ inputs.kernel_modules_remove }}
+        MODULE_FAILURE: ${{ inputs.module_failure }}
+        KERNEL_SERIES: ${{ inputs.kernel_version }}
+        USE_PATCHES: ${{ inputs.use_patches }}
+        KERNEL_PACKAGE: ${{ inputs.kernel_package }}
+        DELETE_SOURCE: ${{ inputs.delete_source }}
+      run: bash "${GITHUB_WORKSPACE}/scripts/kernel_prepare.sh"
+
+    - name: Compile the kernel [ ${{ inputs.kernel_version }} ]
+      id: compile
+      uses: ophub/amlogic-s9xxx-armbian@main
+      with:
+        build_target: kernel
+        kernel_source: ${{ inputs.kernel_source }}
+        kernel_version: ${{ inputs.kernel_version }}
+        kernel_auto: ${{ inputs.kernel_auto }}
+        delete_source: ${{ steps.prep.outputs.delete_source_effective }}
+        kernel_package: ${{ inputs.kernel_package }}
+        kernel_sign: ${{ inputs.kernel_sign }}
+        kernel_toolchain: ${{ inputs.kernel_toolchain }}
+        ccache_clear: ${{ inputs.ccache_clear }}
+        compress_format: ${{ inputs.compress_format }}
+        config_flavor: ${{ steps.prep.outputs.config_flavor_arg }}
+        kernel_config: ${{ steps.prep.outputs.kernel_config_dir }}
+        kernel_patch: ${{ steps.prep.outputs.kernel_patch_dir }}
+        auto_patch: ${{ steps.prep.outputs.auto_patch }}
+        docker_hostpath: /builder
+        docker_image: ophub/armbian-${{ inputs.docker_image }}:arm64
+
+    - name: Post-process kernel (external modules, removals, repack)
+      id: post
+      shell: bash
+      env:
+        WORKSPACE: ${{ github.workspace }}
+        BUILD_ROOT: /builder
+        KERNEL_SIGN: ${{ inputs.kernel_sign }}
+        KERNEL_TOOLCHAIN: ${{ inputs.kernel_toolchain }}
+        KERNEL_CONFIG_EXTRA: ${{ inputs.kernel_config_extra }}
+        MODULE_FAILURE: ${{ inputs.module_failure }}
+        KERNEL_DELETE_SOURCE: ${{ inputs.delete_source }}
+        NEED_EXT_BUILD: ${{ steps.prep.outputs.need_ext_build }}
+        NEED_POST: ${{ steps.prep.outputs.need_post }}
+      run: bash "${GITHUB_WORKSPACE}/scripts/kernel_post.sh"
+
+    # Runs even when the compile or the post-processing failed (but not when nothing was compiled).
+    - name: Save ccache
+      id: ccache_save
+      if: ${{ always() && steps.compile.conclusion != 'skipped' }}
+      uses: actions/cache/save@v5
+      with:
+        path: /builder/ccache
+        key: ${{ env.ccache_key }}
+
+    # Keep only the newest ccache entry per series: the Actions cache quota is 10 GB per repository.
+    # Needs "actions: write" in the calling job; without it this step only prints a warning.
+    - name: Prune older ccache entries
+      if: ${{ always() && steps.ccache_save.conclusion == 'success' }}
+      continue-on-error: true
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+        GH_REPO: ${{ github.repository }}
+        PREFIX: ${{ env.ccache_prefix }}
+      run: |
+        ids="$(gh cache list --key "${PREFIX}" --limit 100 --json id,createdAt \
+            --jq 'sort_by(.createdAt) | reverse | .[1:] | .[].id')" || { echo "::warning::cannot list caches (permission actions: write?)"; exit 0; }
+        for id in ${ids}; do
+            gh cache delete "${id}" >/dev/null 2>&1 && echo "Removed older ccache entry ${id}" || true
+        done
+
+    - name: Upload external module logs (post-processing failed)
+      if: ${{ always() && steps.post.conclusion == 'failure' }}
+      uses: actions/upload-artifact@v7
+      with:
+        name: ext-module-logs-${{ inputs.kernel_version }}
+        path: /builder/compile-kernel/ext/logs
+        retention-days: 7
+        if-no-files-found: ignore
+
+    - name: Collect results
+      id: result
+      shell: bash
+      run: |
+        echo "output_path=${PACKAGED_OUTPUTPATH}" >> "${GITHUB_OUTPUT}"
+        echo "versions=${PACKAGED_OUTPUTTAGS}" >> "${GITHUB_OUTPUT}"
+        echo "Kernel output: ${PACKAGED_OUTPUTPATH} (versions: ${PACKAGED_OUTPUTTAGS})"
+        ls -lh "${PACKAGED_OUTPUTPATH}" || true

@@ -1,0 +1,7 @@
+__pycache__/
+*.pyc
+.kernel-config/
+.ophub-openwrt/
+output/
+artifacts/
+*.zip

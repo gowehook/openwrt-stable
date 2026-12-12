@@ -1,0 +1,78 @@
+# =============================================================================
+# packages.txt - daftar paket default image (dipakai semua build OpenWrt 25.12+)
+# -----------------------------------------------------------------------------
+# Sintaks (pisah dengan spasi / koma / baris baru):
+#   nama-paket     -> masukkan ke rootfs
+#   nama-paket:m   -> hanya dikompilasi, tidak dimasukkan ke rootfs
+#   -nama-paket    -> HAPUS (termasuk paket bawaan/default OpenWrt)
+# Nama yang tidak ada di versi OpenWrt terpilih otomatis dibuang oleh
+# `make defconfig` dan dilaporkan sebagai warning di log (tidak membuat build gagal).
+# Untuk menambah/hapus sesekali tanpa edit file ini, pakai input `extra_packages`
+# di workflow, contoh:  luci-app-statistics collectd -ppp -ppp-mod-pppoe
+# =============================================================================
+
+# --- [A] Ekosistem OPHUB (jangan dihapus kecuali paham risikonya) -------------
+# luci-app-amlogic = menu install/update OpenWrt & kernel di STB.
+luci luci-app-amlogic
+# Dependensi skrip openwrt-install-amlogic / openwrt-update / openwrt-kernel / backup
+bash blkid block-mount curl dosfstools e2fsprogs fdisk jq losetup lsblk parted perl pv uuidgen
+btrfs-progs f2fs-tools mkf2fs xfs-fsck xfs-mkfs partx-utils cfdisk
+pigz bsdtar gzip bzip2 unzip xz xz-utils zstd
+# Modul perl yang dipakai fixcpufreq.pl / balethirq.pl
+perlbase-base perlbase-bytes perlbase-charnames perlbase-class perlbase-config perlbase-cwd
+perlbase-dynaloader perlbase-errno perlbase-essential perlbase-fcntl perlbase-file
+perlbase-filehandle perlbase-getopt perlbase-i18n perlbase-integer perlbase-io perlbase-list
+perlbase-locale perlbase-params perlbase-posix perlbase-re perlbase-scalar perlbase-selectsaver
+perlbase-socket perlbase-symbol perlbase-tie perlbase-time perlbase-unicode perlbase-unicore
+perlbase-utf8 perlbase-xsloader
+
+# --- [B] Tools & LuCI dasar (OpenWrt 25.12+ memakai apk via luci-app-package-manager) ---
+ca-bundle ca-certificates wget-ssl ip-full ethtool iperf3 iftop nano
+luci-app-firewall luci-app-package-manager luci-theme-bootstrap
+luci-app-ttyd ttyd
+luci-app-upnp miniupnpd-nftables
+luci-app-ddns ddns-scripts
+luci-app-samba4 samba4-server
+wireguard-tools luci-proto-wireguard
+
+# --- [C] Kernel module (hanya untuk metadata dependensi & /etc/modules.d) -----
+# Modul .ko sebenarnya berasal dari kernel OPHUB, bukan dari OpenWrt. Paket kmod di
+# sini membuat apk menganggap dependensi sudah terpenuhi dan menyediakan
+# file autoload di /etc/modules.d.
+kmod-fs-btrfs kmod-fs-ext4 kmod-fs-f2fs kmod-fs-vfat kmod-fs-xfs kmod-fs-exfat kmod-fs-ntfs3
+kmod-usb-core kmod-usb2 kmod-usb3 kmod-usb-storage kmod-usb-storage-uas
+kmod-usb-net-asix-ax88179 kmod-usb-net-rtl8152 kmod-usb-net-cdc-ether kmod-usb-net-cdc-ncm
+kmod-usb-net-rndis kmod-usb-net-qmi-wwan kmod-usb-net-cdc-mbim
+kmod-usb-serial kmod-usb-serial-option kmod-usb-serial-wwan kmod-usb-serial-ch341
+kmod-usb-serial-cp210x kmod-usb-serial-pl2303 kmod-usb-wdm
+kmod-tun kmod-veth kmod-macvlan kmod-ipip kmod-bonding kmod-tcp-bbr kmod-fuse kmod-inet-diag
+kmod-nft-offload kmod-nft-tproxy kmod-nft-socket kmod-nft-fib kmod-nft-nat
+kmod-wireguard kmod-ppp kmod-pppoe kmod-pppox
+
+# --- [D] Wi-Fi bawaan STB (opsional, hapus tanda # untuk mengaktifkan) -------
+# kmod-cfg80211 kmod-mac80211 kmod-brcmfmac kmod-brcmutil wpad-basic-mbedtls iw wireless-regdb
+
+# --- [E] Contoh hapus / ganti paket bawaan (aktifkan jika perlu) -------------
+# dnsmasq-full -dnsmasq
+# -ppp -ppp-mod-pppoe -kmod-ppp -kmod-pppoe -kmod-pppox
+# -luci-app-ddns -ddns-scripts
+
+# --- [F] Paket pendamping modul kernel eksternal (sesuaikan dengan sources.txt & modules.txt) ---
+# OpenAppFilter (butuh `pkg OpenAppFilter ...` di sources.txt):
+luci-app-oaf
+# AmneziaWG (butuh `feed amnezia ...` di sources.txt):
+# kmod-amneziawg SENGAJA tidak dipilih. Semua kmod di rootfs dikompilasi untuk kernel OpenWrt STOK, yang
+# DIBUANG oleh remake (isi /lib/modules diganti modul kernel OPHUB), dan amneziawg-tools hanya bergantung
+# pada libc. Compile kmod-amneziawg versi feed gagal (-Werror=missing-prototypes di send.c) dan pernah
+# menggagalkan seluruh rootfs setelah +-2,5 jam. Modul amneziawg yang dipakai di image dibangun dari
+# config/kernel/modules.txt [2] terhadap kernel OPHUB.
+amneziawg-tools luci-proto-amneziawg
+# Wi-Fi (RTL8189FS dan driver Wi-Fi lain yang memakai cfg80211):
+wpad-basic-mbedtls iw kmod-cfg80211 wireless-regdb
+# Wi-Fi USB yang muncul sebagai flashdisk dulu (mode switch):
+# usb-modeswitch
+
+# --- [G] Paket tambahan pribadi -----------------------------------------------
+openssh-sftp-server
+luci-app-nlbwmon luci-app-sqm luci-app-banip
+-luci-i18n-base-zh-cn -luci-i18n-ddns-zh-cn -luci-i18n-dockerman-zh-cn -luci-i18n-firewall-zh-cn -luci-i18n-frpc-zh-cn -luci-i18n-frps-zh-cn -luci-i18n-package-manager-zh-cn -luci-i18n-ttyd-zh-cn -luci-i18n-upnp-zh-cn -luci-i18n-wol-zh-cn

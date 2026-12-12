@@ -1,0 +1,57 @@
+name: CI (tes dan pemeriksaan statis)
+
+# Pemeriksaan murah (sekitar 1 menit) untuk skrip yang menjalankan build sungguhan. Tanpa ini, kesalahan
+# di skrip modul / diagnosis baru ketahuan setelah build GitHub Actions berjam-jam.
+#   - tes unit (tests/): analisis Makefile modul, build modul memakai kbuild mini, diagnosis log OpenWrt
+#   - sintaks bash/python dan YAML semua workflow
+# Jalankan lokal:  python3 -m unittest discover -s tests -v
+
+on:
+  push:
+    paths:
+      - "scripts/**"
+      - "tests/**"
+      - "tools/**"
+      - ".github/**"
+      - "config/kernel/modules.txt"
+  pull_request:
+    paths:
+      - "scripts/**"
+      - "tests/**"
+      - "tools/**"
+      - ".github/**"
+      - "config/kernel/modules.txt"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  tests:
+    name: Tes unit dan pemeriksaan statis
+    runs-on: ubuntu-24.04
+    if: ${{ github.event.repository.owner.id == github.event.sender.id }}
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Unit tests
+        run: python3 -m unittest discover -s tests -v
+
+      - name: Syntax check (bash, python, YAML)
+        run: |
+          set -e
+          for f in scripts/*.sh; do bash -n "${f}"; done
+          python3 -m py_compile scripts/*.py tools/*.py tests/*.py
+          python3 -c "import yaml" 2>/dev/null || sudo apt-get install -y -qq python3-yaml
+          python3 - <<'PY'
+          import glob, yaml
+          files = glob.glob(".github/**/*.yml", recursive=True)
+          for f in files:
+              yaml.safe_load(open(f, encoding="utf-8"))
+          print(f"{len(files)} YAML file(s) parsed OK")
+          PY
+
+      - name: Parse the module list
+        run: python3 scripts/kernel_ext.py modules --file config/kernel/modules.txt --out "${RUNNER_TEMP}/modules.list"

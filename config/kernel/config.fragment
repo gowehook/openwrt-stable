@@ -1,0 +1,24 @@
+# =============================================================================
+# config.fragment - ubah opsi .config kernel OPHUB (template config-<seri>)
+# =============================================================================
+# Diterapkan ke template resmi OPHUB (ophub/kernel -> kernel-config/release/<flavor>)
+# sebelum kompilasi. Cocok untuk mengaktifkan/mematikan fitur kernel.
+#
+#   CONFIG_FOO=y | CONFIG_FOO=m | CONFIG_FOO=n | CONFIG_FOO="teks" | CONFIG_FOO=123
+#   FOO=m                    (awalan CONFIG_ boleh dihilangkan)
+#   -CONFIG_FOO              (nonaktifkan, sama dengan "# CONFIG_FOO is not set")
+#   6.12:CONFIG_FOO=y        (hanya untuk seri 6.12; seri lain tidak terpengaruh)
+#
+# Opsi yang dependensinya tidak terpenuhi akan dikembalikan oleh Kconfig; hal itu
+# dilaporkan sebagai warning di log setelah kompilasi.
+# Juga bisa lewat input workflow `kernel_config_extra` (pisah dengan ';').
+#
+# Contoh:
+#   CONFIG_TCP_CONG_BBR=y
+#   -CONFIG_DEBUG_INFO
+# =============================================================================
+#
+# Contoh yang berkaitan dengan modul eksternal (BELUM DIUJI):
+#   CONFIG_R8169=m          -> r8125: jadikan r8169 modul agar bisa dihapus/blacklist
+#   (AmneziaWG/OAF)         -> butuh fitur netfilter/conntrack/UDP tunnel/crypto aktif; periksa dulu dengan
+#                              zcat /proc/config.gz di STB, tambahkan hanya yang benar-benar kurang.

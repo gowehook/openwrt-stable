@@ -1,0 +1,293 @@
+#==============================================================================
+# Compile kernel (custom)  - rantai build kernel OPHUB + kustomisasi
+#
+# Kategori input (lihat docs/INPUTS.md):
+#   [DASAR]  apa yang dibuat      [KUSTOM-KERNEL] signature, modul, patch, config
+#   [LANJUT] pengaturan lanjutan (biarkan default)
+#
+# Mode check_only berhenti sebelum compile dan hanya memvalidasi modul/patch/config.
+# Dibuat oleh tools/sync_ophub.py dari workflow OPHUB. Kustomisasi permanen: config/kernel/.
+#==============================================================================
+name: Compile kernel (custom)
+
+on:
+  workflow_dispatch:
+    inputs:
+      #---------------------------------------------------------------- [DASAR]
+      check_only:
+        description: "[DASAR] CEK SAJA (dry-run): validasi input, sumber modul, patch & config kernel, lalu berhenti. Tanpa compile/upload/Release."
+        required: false
+        default: false
+        type: boolean
+      kernel_version:
+        description: "[DASAR] Seri kernel yang dibangun (all = semua seri, satu job per seri)."
+        required: false
+        default: "6.18.y"
+        type: choice
+        options:
+          - "all"
+          - "6.1.y"
+          - "6.6.y"
+          - "6.12.y"
+          - "6.18.y"
+      kernel_usage:
+        description: "[DASAR] Keluarga tag Release tujuan (kernel_<usage>). Biarkan stable kecuali Anda tahu perlunya."
+        required: false
+        default: "stable"
+        type: choice
+        options:
+          - "stable"
+          - "flippy"
+          - "beta"
+      upload_release:
+        description: "[DASAR] Unggah hasil ke Release kernel_<usage> repo ini (selain artifact workflow)."
+        required: false
+        default: true
+        type: boolean
+      #---------------------------------------------------------------- [KUSTOM-KERNEL]
+      kernel_sign:
+        description: "[KUSTOM-KERNEL] Nama/signature kernel, mis. -nama => uname -r 6.12.x-nama"
+        required: false
+        default: "-custom"
+        type: string
+      kernel_modules_extra:
+        description: "[KUSTOM-KERNEL] Modul eksternal 'nama|git-url|ref|subdir|make-args|autoload|patches|kernel' dipisah ';'. Panduan: docs/EXTERNAL-MODULES.md"
+        required: false
+        default: ""
+        type: string
+      kernel_modules_remove:
+        description: "[KUSTOM-KERNEL] Modul bawaan yang dihapus (nama atau glob, dipisah spasi/koma)."
+        required: false
+        default: ""
+        type: string
+      kernel_config_extra:
+        description: "[KUSTOM-KERNEL] Ubah .config kernel, mis. CONFIG_FOO=m; -CONFIG_BAR"
+        required: false
+        default: ""
+        type: string
+      module_failure:
+        description: "[KUSTOM-KERNEL] stop = satu modul eksternal gagal -> job gagal | skip = modul itu dilewati & dilaporkan, kernel tetap jadi"
+        required: false
+        default: "stop"
+        type: choice
+        options:
+          - stop
+          - skip
+      #---------------------------------------------------------------- [LANJUT]
+      kernel_source:
+        description: "[LANJUT] Sumber kernel (pemilik repo linux-X.Y.y)."
+        required: false
+        default: "ophub"
+        type: choice
+        options:
+          - "unifreq"
+          - "ophub"
+      kernel_toolchain:
+        description: "[LANJUT] Toolchain kompilasi."
+        required: false
+        default: "gcc"
+        type: choice
+        options:
+          - "clang"
+          - "gcc"
+          - "gcc-15.3.rel2"
+          - "gcc-15.3"
+          - "gcc-15.2"
+          - "gcc-14.3"
+          - "gcc-14.2"
+      kernel_package:
+        description: "[LANJUT] Paket yang dikompilasi (all = lengkap; dtbs = hanya device tree, tanpa modul)."
+        required: false
+        default: "all"
+        type: choice
+        options:
+          - "all"
+          - "dtbs"
+      config_flavor:
+        description: "[LANJUT] Flavor config kernel OPHUB (stable / rk3588 / rk35xx / h6 ...)."
+        required: false
+        default: "stable"
+        type: string
+      docker_image:
+        description: "[LANJUT] Image Docker Armbian untuk kompilasi."
+        required: false
+        default: "resolute"
+        type: choice
+        options:
+          - "trixie"
+          - "bookworm"
+          - "resolute"
+          - "noble"
+      kernel_auto:
+        description: "[LANJUT] Pakai sub-versi terbaru dari seri yang dipilih."
+        required: false
+        default: true
+        type: boolean
+      delete_source:
+        description: "[LANJUT] Hapus source setelah kompilasi (hemat disk). Dimatikan otomatis bila ada modul eksternal."
+        required: false
+        default: true
+        type: boolean
+      ccache_clear:
+        description: "[LANJUT] Kosongkan cache ccache sebelum kompilasi."
+        required: false
+        default: false
+        type: boolean
+
+env:
+  TZ: Etc/UTC
+
+jobs:
+  setup:
+    runs-on: ubuntu-24.04
+    if: ${{ github.event.repository.owner.id == github.event.sender.id }}
+    env:
+      GH_TOKEN: ${{ github.token }}
+    outputs:
+      matrix: ${{ steps.check.outputs.matrix }}
+      sign: ${{ steps.check.outputs.sign }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Validate inputs
+        id: check
+        env:
+          IN_CHECK_ONLY: ${{ inputs.check_only }}
+          IN_KERNEL_VERSION: ${{ inputs.kernel_version }}
+          IN_KERNEL_USAGE: ${{ inputs.kernel_usage }}
+          IN_KERNEL_SIGN: ${{ inputs.kernel_sign }}
+          IN_KERNEL_MODULES_EXTRA: ${{ inputs.kernel_modules_extra }}
+          IN_KERNEL_MODULES_REMOVE: ${{ inputs.kernel_modules_remove }}
+          IN_KERNEL_PACKAGE: ${{ inputs.kernel_package }}
+          ALL_KERNEL_VERSIONS: "6.1.y 6.6.y 6.12.y 6.18.y"
+        run: python3 scripts/check_inputs.py kernel
+
+      - name: Record OPHUB commits
+        run: |
+          # shellcheck disable=SC1091
+          source scripts/ophub-upstream.env
+          python3 scripts/ophub_commits.py ophub/amlogic-s9xxx-armbian ophub/upload-to-releases \
+            --extra-url "${KCFG_REPO}@${KCFG_BRANCH}"
+
+  check:
+    needs: setup
+    if: ${{ inputs.check_only }}
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.setup.outputs.matrix) }}
+    name: check-${{ matrix.kernel_version }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Check modules, patches and kernel config (no compile)
+        env:
+          WORKSPACE: ${{ github.workspace }}
+          BUILD_ROOT: ${{ runner.temp }}/kcheck
+          KERNEL_SERIES: ${{ matrix.kernel_version }}
+          KERNEL_MODULES_EXTRA: ${{ inputs.kernel_modules_extra }}
+          KERNEL_MODULES_REMOVE: ${{ inputs.kernel_modules_remove }}
+          KERNEL_CONFIG_EXTRA: ${{ inputs.kernel_config_extra }}
+          CONFIG_FLAVOR: ${{ inputs.config_flavor }}
+          MODULE_FAILURE: ${{ inputs.module_failure }}
+          KERNEL_PACKAGE: ${{ inputs.kernel_package }}
+          DELETE_SOURCE: "true"
+        run: |
+          bash scripts/kernel_prepare.sh
+          { echo "### Cek kernel ${KERNEL_SERIES}: modul, patch & config OK (lihat log untuk detail)";
+            [[ -s "${BUILD_ROOT}/compile-kernel/ext/failed.txt" ]] && sed 's/^/- DILEWATI: /' "${BUILD_ROOT}/compile-kernel/ext/failed.txt"; } >> "${GITHUB_STEP_SUMMARY}" || true
+
+  build:
+    needs: setup
+    if: ${{ !inputs.check_only }}
+    runs-on: ubuntu-26.04-arm
+    timeout-minutes: 350
+    permissions:
+      contents: write
+      actions: write # prune older ccache entries (gh cache delete)
+
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.setup.outputs.matrix) }}
+
+    name: compile-kernel-${{ matrix.kernel_version }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Prepare runner
+        uses: ./.github/actions/prepare-runner
+        with:
+          kind: kernel
+
+      - name: Compile and customise the kernel [ ${{ matrix.kernel_version }} ]
+        id: kernel
+        uses: ./.github/actions/kernel-build
+        with:
+          kernel_version: ${{ matrix.kernel_version }}
+          kernel_source: ${{ inputs.kernel_source }}
+          kernel_auto: ${{ inputs.kernel_auto }}
+          delete_source: ${{ inputs.delete_source }}
+          kernel_package: ${{ inputs.kernel_package }}
+          kernel_toolchain: ${{ inputs.kernel_toolchain }}
+          ccache_clear: ${{ inputs.ccache_clear }}
+          docker_image: ${{ inputs.docker_image }}
+          kernel_sign: ${{ needs.setup.outputs.sign }}
+          config_flavor: ${{ inputs.config_flavor }}
+          kernel_config_extra: ${{ inputs.kernel_config_extra }}
+          kernel_modules_extra: ${{ inputs.kernel_modules_extra }}
+          kernel_modules_remove: ${{ inputs.kernel_modules_remove }}
+          module_failure: ${{ inputs.module_failure }}
+          github_token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Upload kernel as workflow artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: kernel-${{ matrix.kernel_version }}
+          path: |
+            ${{ steps.kernel.outputs.output_path }}/*.tar.gz
+            ${{ steps.kernel.outputs.output_path }}/*.ext-modules.txt
+          retention-days: 7
+          if-no-files-found: error
+
+      - name: Prepare release
+        if: ${{ inputs.upload_release }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: kernel_${{ inputs.kernel_usage }}
+        run: |
+          # Create the release once (matrix jobs run in parallel); ignore "already exists".
+          gh release view "${TAG}" >/dev/null 2>&1 ||
+            gh release create "${TAG}" --title "${TAG}" --target "${GITHUB_SHA}" \
+              --notes "Custom kernels built with OPHUB scripts." || true
+
+      - name: Upload kernel to Release
+        uses: ophub/upload-to-releases@main
+        if: ${{ inputs.upload_release && success() }}
+        with:
+          tag: kernel_${{ inputs.kernel_usage }}
+          artifacts: ${{ steps.kernel.outputs.output_path }}/*.tar.gz
+          allow_updates: true
+          remove_artifacts: false
+          replaces_artifacts: true
+          make_latest: false
+          gh_token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Upload external module manifest to Release
+        if: ${{ inputs.upload_release && success() }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: kernel_${{ inputs.kernel_usage }}
+          OUT: ${{ steps.kernel.outputs.output_path }}
+        run: |
+          shopt -s nullglob
+          files=()
+          for f in "${OUT}"/*.ext-modules.txt; do
+            [[ -s "${f}" ]] && files+=("${f}")
+          done
+          [[ ${#files[@]} -gt 0 ]] && gh release upload "${TAG}" "${files[@]}" --clobber || true
