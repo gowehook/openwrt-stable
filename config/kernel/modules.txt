@@ -42,7 +42,7 @@ amneziawg | https://github.com/amnezia-vpn/amneziawg-linux-kernel-module.git | |
 # Alternatif sumber:
 # rtl8189fs | https://github.com/elsangithub/Driver_rtl8189fs_for_HG680P_Wifion.git | main | | CONFIG_RTL8189FS=m KCFLAGS=-Wno-error | yes
 # rtl8189fs | https://github.com/elsangithub/Driver_rtl8189fs_for_HG680P_Wifion.git | main | | CONFIG_RTL8189FS=m KCFLAGS=-Wno-error | yes | >=5.12.0:https://gist.githubusercontent.com/gowehook/94edb4ddba1caa3c634ea2c658a0ea0c/raw/0001-fix-del-virtual-intf-deadlock.patch
-rtl8189fs | https://github.com/jwrdegoede/rtl8189ES_linux.git | rtl8189fs | | CONFIG_RTL8189FS=m KCFLAGS=-Wno-error | no | >=5.12.0:https://gist.githubusercontent.com/gowehook/94edb4ddba1caa3c634ea2c658a0ea0c/raw/0001-fix-del-virtual-intf-deadlock.patch >=6.12.101:https://raw.githubusercontent.com/Ag2sap/HG680P-WiFi-Fix-Armbian-ARM64-RTL8189FS-Driver-Kernel-6.12-/refs/heads/main/patches/kernel-6.12/0001-cfg80211-set-monitor-channel-signature.patch
+rtl8189fs | https://github.com/jwrdegoede/rtl8189ES_linux.git | rtl8189fs | | CONFIG_RTL8189FS=m KCFLAGS=-Wno-error | no | >=5.12.0:https://gist.githubusercontent.com/gowehook/94edb4ddba1caa3c634ea2c658a0ea0c/raw/0001-fix-del-virtual-intf-deadlock.patch
 
 # [4] Contoh Realtek r8125 (NIC 2,5 GbE) - hapus/blacklist r8169 di modules-remove.txt & config/image-files/
 # r8125 | https://github.com/awesometic/realtek-r8125-dkms.git | master | src | ENABLE_RSS_SUPPORT=y ENABLE_MULTIPLE_TX_QUEUE=y | yes
