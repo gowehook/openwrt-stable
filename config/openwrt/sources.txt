@@ -18,6 +18,6 @@ pkg OpenAppFilter https://github.com/destan19/OpenAppFilter.git master
 #
 # AmneziaWG: feed resmi berisi amneziawg-tools, luci-proto-amneziawg, kmod-amneziawg.
 # Periksa URL-nya; pasangan modul kernelnya ada di config/kernel/modules.txt [2].
-apk amnezia https://github.com/Slava-Shchipunov/awg-openwrt
+pkg amnezia https://github.com/Slava-Shchipunov/awg-openwrt
 
 pkg vantage https://github.com/anothaDev/luci-theme-vantage.git main
