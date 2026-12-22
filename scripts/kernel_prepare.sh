@@ -33,9 +33,9 @@ rm -rf "${EXT}/stage" "${EXT}/work" "${EXT}/modules.list" "${EXT}/remove.list" "
 
 #---- external modules + removal list (order: config file, then workflow input) --------
 python3 "${SCRIPT_DIR}/kernel_ext.py" modules --file "${CFG}/modules.txt" \
-    --spec "${KERNEL_MODULES_EXTRA:-}" --out "${EXT}/modules.list"
+    --spec="${KERNEL_MODULES_EXTRA:-}" --out "${EXT}/modules.list"
 python3 "${SCRIPT_DIR}/kernel_ext.py" remove --file "${CFG}/modules-remove.txt" \
-    --spec "${KERNEL_MODULES_REMOVE:-}" --out "${EXT}/remove.list"
+    --spec="${KERNEL_MODULES_REMOVE:-}" --out "${EXT}/remove.list"
 
 while IFS='|' read -r name kind src _rest; do
     [[ "${kind:-}" == "local" ]] || continue
@@ -84,7 +84,7 @@ if [[ "${has_frag}" == "true" ]]; then
         { echo "::error::Config flavor '${CONFIG_FLAVOR}' not found in ${KCFG_REPO}/${KCFG_PATH}"; exit 1; }
     python3 "${SCRIPT_DIR}/kernel_config.py" apply \
         --src "${TMP}/kcfg/${KCFG_PATH}/${CONFIG_FLAVOR}" --dst "${WORKSPACE}/.kernel-config" \
-        --file "${frag_file}" --spec "${KERNEL_CONFIG_EXTRA:-}"
+        --file "${frag_file}" --spec="${KERNEL_CONFIG_EXTRA:-}"
     kernel_config_dir=".kernel-config"
 else
     [[ "${CONFIG_FLAVOR}" != "${KCFG_DEFAULT_FLAVOR:-stable}" ]] && config_flavor_arg="${CONFIG_FLAVOR}"

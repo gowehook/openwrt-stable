@@ -27,7 +27,7 @@ EXAMPLES
                               --armbian ../amlogic-s9xxx-armbian-main.zip
   python3 tools/sync_ophub.py --out . --check                # CI: exit 1 when out of date
   python3 tools/sync_ophub.py --out . --dry-run              # show what would change
-  python3 tools/sync_ophub.py --out . --zip ../openwrt-stable-v1.0.0.zip
+  python3 tools/sync_ophub.py --out . --zip ../openwrt-stable-v2.0.0.zip
 """
 import argparse
 import hashlib
@@ -45,7 +45,7 @@ import urllib.request
 import zipfile
 
 GENERATOR_VERSION = 2
-BUILDER_VERSION = "1.1.0"
+BUILDER_VERSION = "2.0.0"
 LOCK_NAME = ".ophub-sync.json"
 
 REPOS = {
@@ -1182,6 +1182,7 @@ runs:
         path: /builder/compile-kernel/ext/logs
         retention-days: 7
         if-no-files-found: ignore
+        overwrite: true # "Re-run failed jobs" uploads the same name again
 
     - name: Collect results
       id: result
@@ -1239,9 +1240,18 @@ runs:
 # Alur: prepare -> (check-kernel | kernel) + rootfs -> package -> finalize
 # Mode check_only berhenti sebelum compile dan hanya memvalidasi.
 #
+# config_profile (opsional): 1 URL repo Git berisi kustomisasi (struktur sama dengan config/).
+# Job prepare mengkloningnya SEKALI dan menyimpannya sebagai artifact "config-profile"
+# (retensi 1 hari); semua job lain hanya mengunduh artifact itu. Panduan: docs/CONFIG-PROFILE.md
+#
 # Dibuat oleh tools/sync_ophub.py dari workflow OPHUB. Kustomisasi permanen: folder config/.
 #==============================================================================
 name: Build OpenWrt stable system image
+
+# Judul run: versi OpenWrt, board, kernel, signature (+profil bila config_profile diisi).
+# run-name hanya bisa memakai github/inputs; sidik jari rootfs & nilai hasil hitung ada di
+# anotasi dan ringkasan run.
+run-name: "${{ inputs.check_only && '[CEK] ' || '' }}OpenWrt ${{ inputs.openwrt_release == 'custom' && inputs.openwrt_custom_ref || inputs.openwrt_release }} · ${{ inputs.openwrt_board }} · ${{ inputs.kernel_mode }} ${{ inputs.openwrt_kernel }} · ${{ startsWith(inputs.signature, '-') && inputs.signature || format('-{0}', inputs.signature || 'custom') }}${{ inputs.config_profile != '' && ' · +profil' || '' }}"
 
 on:
   workflow_dispatch:
@@ -1268,6 +1278,16 @@ on:
         description: "[DASAR] Board: all | amlogic | rockchip | allwinner | first50 | range0_30 | atau nama dipisah koma (s905x3,h68k). Daftar: docs/boards.txt"
         required: false
         default: "all"
+        type: string
+      signature:
+        description: "[DASAR] Signature kernel + image, TANPA awalan '-': kernel jadi uname -r 6.12.x-<isi>, banner image memakai <isi>. Huruf/angka/. _ -, maks 40."
+        required: false
+        default: "custom"
+        type: string
+      config_profile:
+        description: "[DASAR] (Opsional) Profil konfigurasi eksternal: https://github.com/USER/REPO[@branch_or_tag][:subdir]. Isi meniru folder config/. Panduan: docs/CONFIG-PROFILE.md"
+        required: false
+        default: ""
         type: string
       #---------------------------------------------------------------- [ROOTFS]
       extra_packages:
@@ -1328,11 +1348,6 @@ on:
         options:
           @@OPTIONS_KERNEL_USAGE@@
       #---------------------------------------------------------------- [KUSTOM-KERNEL] (hanya kernel_mode=compile)
-      kernel_sign:
-        description: "[KUSTOM-KERNEL] Nama/signature kernel, mis. -nama => uname -r 6.12.x-nama"
-        required: false
-        default: "-custom"
-        type: string
       kernel_modules_extra:
         description: "[KUSTOM-KERNEL] Modul eksternal 'nama|git-url|ref|subdir|make-args|autoload|patches|kernel' dipisah ';'. Panduan: docs/EXTERNAL-MODULES.md"
         required: false
@@ -1362,13 +1377,8 @@ on:
         default: true
         type: boolean
       #---------------------------------------------------------------- [IMAGE]
-      builder_name:
-        description: "[IMAGE] Nama pembuat pada banner image (huruf, angka, . _ -)."
-        required: false
-        default: "yourname"
-        type: string
       openwrt_size:
-        description: "[IMAGE] Ukuran rootfs dalam MiB (kosong = default OPHUB)."
+        description: "[IMAGE] Ukuran partisi dalam MiB: rootfs (>= 1024, mis. 2048) atau boot/rootfs (mis. 512/2048). Kosong = default OPHUB."
         required: false
         default: ""
         type: string
@@ -1418,9 +1428,14 @@ jobs:
       rootfs_fp: ${{ steps.fp.outputs.fp }}
       rootfs_cached: ${{ steps.lookup.outputs.cached }}
       ophub_commits: ${{ steps.commits.outputs.commits }}
+      profile_mode: ${{ steps.profile.outputs.mode }}
+      profile_commit: ${{ steps.profile.outputs.commit }}
+      profile_items: ${{ steps.profile.outputs.items }}
     steps:
       - name: Checkout
         uses: @@ACTION_CHECKOUT@@
+        with:
+          persist-credentials: false
 
       - name: Checkout OPHUB board database
         uses: @@ACTION_CHECKOUT@@
@@ -1435,7 +1450,7 @@ jobs:
         env:
           SELECTOR: ${{ inputs.openwrt_release }}
           CUSTOM_REF: ${{ inputs.openwrt_custom_ref }}
-        run: python3 scripts/resolve_openwrt_ref.py "${SELECTOR}" --custom "${CUSTOM_REF}"
+        run: python3 scripts/resolve_openwrt_ref.py "${SELECTOR}" --custom="${CUSTOM_REF}"
 
       - name: Validate inputs (conflicts, formats, kernel Release)
         id: names
@@ -1449,13 +1464,13 @@ jobs:
           IN_KERNEL_MODE: ${{ inputs.kernel_mode }}
           IN_OPENWRT_KERNEL: ${{ inputs.openwrt_kernel }}
           IN_KERNEL_USAGE: ${{ inputs.kernel_usage }}
-          IN_KERNEL_SIGN: ${{ inputs.kernel_sign }}
+          IN_SIGNATURE: ${{ inputs.signature }}
+          IN_CONFIG_PROFILE: ${{ inputs.config_profile }}
           IN_KERNEL_MODULES_EXTRA: ${{ inputs.kernel_modules_extra }}
           IN_KERNEL_MODULES_REMOVE: ${{ inputs.kernel_modules_remove }}
           IN_KERNEL_CONFIG_EXTRA: ${{ inputs.kernel_config_extra }}
           IN_MODULE_FAILURE: ${{ inputs.module_failure }}
           IN_KERNEL_PUBLISH: ${{ inputs.kernel_publish }}
-          IN_BUILDER_NAME: ${{ inputs.builder_name }}
           IN_OPENWRT_SIZE: ${{ inputs.openwrt_size }}
           IN_KERNEL_SOURCE: ${{ inputs.kernel_source }}
           IN_KERNEL_TOOLCHAIN: ${{ inputs.kernel_toolchain }}
@@ -1463,6 +1478,33 @@ jobs:
           DEFAULT_KERNEL_TOOLCHAIN: "@@DEFAULT_KERNEL_TOOLCHAIN@@"
           SERIES_BRANCH: ${{ steps.ref.outputs.series_branch }}
         run: python3 scripts/check_inputs.py image
+
+      # The profile repository is cloned exactly once, here. Every other job downloads this snapshot.
+      - name: Snapshot config profile (clone once)
+        id: profile
+        if: ${{ inputs.config_profile != '' }}
+        env:
+          PROFILE_URL: ${{ inputs.config_profile }}
+        run: python3 scripts/config_profile.py fetch --url "${PROFILE_URL}" --out "${RUNNER_TEMP}/config-profile.tar.gz"
+
+      - name: Upload config profile snapshot (1 day)
+        if: ${{ inputs.config_profile != '' }}
+        uses: @@ACTION_UPLOAD_ARTIFACT@@
+        with:
+          name: config-profile
+          path: ${{ runner.temp }}/config-profile.tar.gz
+          retention-days: 1
+          overwrite: true
+          if-no-files-found: error
+
+      # Applied BEFORE the fingerprint below, so the rootfs_cache key covers the profile's content.
+      - name: Apply config profile
+        if: ${{ inputs.config_profile != '' }}
+        env:
+          KERNEL_MODE: ${{ inputs.kernel_mode }}
+        run: |
+          python3 scripts/config_profile.py apply --archive "${RUNNER_TEMP}/config-profile.tar.gz" \
+            --workspace "${GITHUB_WORKSPACE}" --kernel-mode "${KERNEL_MODE}"
 
       - name: Select boards
         id: boards
@@ -1473,7 +1515,7 @@ jobs:
         run: |
           python3 scripts/select_boards.py \
             --db .ophub-openwrt/make-openwrt/openwrt-files/common-files/etc/model_database.conf \
-            --spec "${SPEC}" --kernels "${KERNELS}" --mode "${MODE}" --auto true
+            --spec="${SPEC}" --kernels="${KERNELS}" --mode="${MODE}" --auto true
 
       - name: Record OPHUB commits
         id: commits
@@ -1510,34 +1552,37 @@ jobs:
             python3 scripts/rootfs_cache.py lookup --fp "${FP}"
           fi
 
-      - name: Build plan (job summary)
+      - name: Run description (job summary + annotation)
         env:
-          CHECK_ONLY: ${{ inputs.check_only }}
-          REF: ${{ steps.ref.outputs.ref }}
-          SHA: ${{ steps.ref.outputs.sha }}
-          FP: ${{ steps.fp.outputs.fp }}
-          CACHED: ${{ steps.lookup.outputs.cached }}
-          MODE: ${{ inputs.kernel_mode }}
-          KERNELS: ${{ inputs.openwrt_kernel }}
-          SIGN: ${{ steps.names.outputs.kernel_sign }}
-          BOARDS: ${{ steps.boards.outputs.board_count }}
-        run: |
-          {
-            echo "### Rencana build"
-            [[ "${CHECK_ONLY}" == "true" ]] && echo "> **MODE CEK SAJA** - tidak ada compile, upload, atau Release."
-            echo "- OpenWrt: \`${REF}\` (commit \`${SHA:0:12}\`)"
-            if [[ "${CACHED}" == "true" ]]; then
-              echo "- Rootfs: **dipakai ulang** dari Release \`rootfs_cache\` (sidik jari \`${FP}\`) - build rootfs dilewati"
-            else
-              echo "- Rootfs: **akan dibangun** (sidik jari \`${FP}\`)"
-            fi
-            if [[ "${MODE}" == "compile" ]]; then
-              echo "- Kernel: **dibangun** untuk \`${KERNELS}\`, signature \`${SIGN}\`"
-            else
-              echo "- Kernel: mode \`${MODE}\` (tidak dibangun), seri \`${KERNELS}\`"
-            fi
-            echo "- Board yang akan dibuat: **${BOARDS}**"
-          } >> "${GITHUB_STEP_SUMMARY}"
+          IN_CHECK_ONLY: ${{ inputs.check_only }}
+          IN_OPENWRT_RELEASE: ${{ inputs.openwrt_release }}
+          IN_OPENWRT_BOARD: ${{ inputs.openwrt_board }}
+          IN_OPENWRT_IP: ${{ inputs.openwrt_ip }}
+          IN_OPENWRT_SIZE: ${{ inputs.openwrt_size }}
+          IN_KERNEL_MODE: ${{ inputs.kernel_mode }}
+          IN_OPENWRT_KERNEL: ${{ inputs.openwrt_kernel }}
+          IN_KERNEL_USAGE: ${{ inputs.kernel_usage }}
+          IN_KERNEL_PUBLISH: ${{ inputs.kernel_publish }}
+          IN_MODULE_FAILURE: ${{ inputs.module_failure }}
+          IN_SIGNATURE: ${{ inputs.signature }}
+          IN_CONFIG_PROFILE: ${{ inputs.config_profile }}
+          IN_EXTRA_PACKAGES: ${{ inputs.extra_packages }}
+          IN_EXTRA_SOURCES: ${{ inputs.extra_sources }}
+          IN_EXTRA_CONFIG: ${{ inputs.extra_config }}
+          IN_UCI_DEFAULTS_INLINE: ${{ inputs.uci_defaults_inline }}
+          IN_KERNEL_MODULES_EXTRA: ${{ inputs.kernel_modules_extra }}
+          IN_KERNEL_MODULES_REMOVE: ${{ inputs.kernel_modules_remove }}
+          IN_KERNEL_CONFIG_EXTRA: ${{ inputs.kernel_config_extra }}
+          PLAN_REF: ${{ steps.ref.outputs.ref }}
+          PLAN_SHA: ${{ steps.ref.outputs.sha }}
+          PLAN_FP: ${{ steps.fp.outputs.fp }}
+          PLAN_CACHED: ${{ steps.lookup.outputs.cached }}
+          PLAN_BOARDS: ${{ steps.boards.outputs.board_count }}
+          PLAN_SIGNATURE: ${{ steps.names.outputs.builder }}
+          PROFILE_MODE: ${{ steps.profile.outputs.mode }}
+          PROFILE_COMMIT: ${{ steps.profile.outputs.commit }}
+          PROFILE_ITEMS: ${{ steps.profile.outputs.items }}
+        run: python3 scripts/run_summary.py image
 
       - name: Create releases once (parallel jobs only add assets)
         if: ${{ !inputs.check_only }}
@@ -1550,9 +1595,14 @@ jobs:
           gh release view "${BUILD_TAG}" >/dev/null 2>&1 ||
             gh release create "${BUILD_TAG}" --title "${BUILD_TAG}" --target "${GITHUB_SHA}" \
               --notes "Build in progress..." || true
-          gh release view rootfs_cache >/dev/null 2>&1 ||
+          CACHE_NOTES="Cache rootfs OpenWrt (dipakai ulang otomatis oleh workflow). Jangan dihapus manual; hanya 5 build terbaru yang disimpan."
+          if gh release view rootfs_cache >/dev/null 2>&1; then
+            # idempotent; repairs a release whose notes / prerelease flag were reset by an older upload
+            gh release edit rootfs_cache --prerelease --notes "${CACHE_NOTES}" || true
+          else
             gh release create rootfs_cache --title "rootfs_cache" --target "${GITHUB_SHA}" --prerelease \
-              --notes "Cache rootfs OpenWrt (dipakai ulang otomatis oleh workflow). Jangan dihapus manual; hanya 5 build terbaru yang disimpan." || true
+              --notes "${CACHE_NOTES}" || true
+          fi
           if [[ "${KERNEL_MODE}" == "compile" && "${KERNEL_PUBLISH}" == "true" ]]; then
             gh release view "${KERNEL_TAG}" >/dev/null 2>&1 ||
               gh release create "${KERNEL_TAG}" --title "${KERNEL_TAG}" --target "${GITHUB_SHA}" \
@@ -1571,6 +1621,12 @@ jobs:
     steps:
       - name: Checkout
         uses: @@ACTION_CHECKOUT@@
+
+      - name: Apply config profile
+        if: ${{ inputs.config_profile != '' }}
+        uses: ./.github/actions/apply-profile
+        with:
+          kernel_mode: ${{ inputs.kernel_mode }}
 
       - name: Check modules, patches and kernel config (no compile)
         env:
@@ -1605,6 +1661,12 @@ jobs:
       - name: Checkout
         uses: @@ACTION_CHECKOUT@@
 
+      - name: Apply config profile
+        if: ${{ inputs.config_profile != '' }}
+        uses: ./.github/actions/apply-profile
+        with:
+          kernel_mode: ${{ inputs.kernel_mode }}
+
       - name: Prepare runner
         uses: ./.github/actions/prepare-runner
         with:
@@ -1633,6 +1695,7 @@ jobs:
             ${{ steps.kernel.outputs.output_path }}/*.ext-modules.txt
           retention-days: 3
           if-no-files-found: error
+          overwrite: true # "Re-run failed jobs" uploads the same name again
 
       - name: Upload kernel to Release
         uses: @@OPHUB_UPLOAD_ACTION@@
@@ -1640,7 +1703,7 @@ jobs:
         with:
           tag: kernel_${{ inputs.kernel_usage }}
           artifacts: ${{ steps.kernel.outputs.output_path }}/*.tar.gz
-          allow_updates: true
+          allow_updates: false # keep the release notes written in "prepare"
           remove_artifacts: false
           replaces_artifacts: true
           make_latest: false
@@ -1656,8 +1719,15 @@ jobs:
         run: |
           shopt -s nullglob
           files=()
-          for f in "${OUT}"/*.ext-modules.txt; do
-            [[ -s "${f}" ]] && files+=("${f}")
+          for tarball in "${OUT}"/*.tar.gz; do
+            version="$(basename "${tarball}" .tar.gz)"
+            [[ "${version}" == deb-* ]] && continue
+            if [[ -s "${OUT}/${version}.ext-modules.txt" ]]; then
+              files+=("${OUT}/${version}.ext-modules.txt")
+            else
+              # this build has no external modules: drop the manifest of an older build of the same version
+              gh release delete-asset "${TAG}" "${version}.ext-modules.txt" --yes >/dev/null 2>&1 || true
+            fi
           done
           [[ ${#files[@]} -gt 0 ]] && gh release upload "${TAG}" "${files[@]}" --clobber || true
 
@@ -1676,6 +1746,7 @@ jobs:
       OWRT_DIR: /builder/openwrt
       OWRT_REPO_URL: ${{ needs.prepare.outputs.repo_url }}
       OWRT_REF: ${{ needs.prepare.outputs.ref }}
+      OWRT_SHA: ${{ needs.prepare.outputs.sha }}
       OWRT_VERSION: ${{ needs.prepare.outputs.version }}
       OWRT_SERIES_BRANCH: ${{ needs.prepare.outputs.series_branch }}
       OWRT_FEEDS_URL: ${{ needs.prepare.outputs.feeds_url }}
@@ -1691,11 +1762,20 @@ jobs:
       ROOTFS_FP: ${{ needs.prepare.outputs.rootfs_fp }}
       OUT_DIR: /builder/output
       CCACHE_DIR: /builder/openwrt/.ccache
-      GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
+      # No GH_TOKEN here: this job runs diy-part*.sh (possibly from a config_profile). The token is
+      # passed only to the steps below that call `gh`, and the checkout does not persist credentials.
     steps:
       - name: Checkout
         uses: @@ACTION_CHECKOUT@@
+        with:
+          persist-credentials: false
+
+      - name: Apply config profile
+        if: ${{ inputs.config_profile != '' }}
+        uses: ./.github/actions/apply-profile
+        with:
+          kernel_mode: ${{ inputs.kernel_mode }}
 
       - name: Prepare runner
         uses: ./.github/actions/prepare-runner
@@ -1764,6 +1844,7 @@ jobs:
         if: ${{ always() && steps.ccache_save.conclusion == 'success' }}
         continue-on-error: true
         env:
+          GH_TOKEN: ${{ github.token }}
           PREFIX: openwrt-${{ needs.prepare.outputs.ref }}-
         run: |
           ids="$(gh cache list --key "${PREFIX}" --limit 100 --json id,createdAt \
@@ -1782,7 +1863,8 @@ jobs:
         with:
           tag: rootfs_cache
           artifacts: /builder/output/*
-          allow_updates: true
+          allow_updates: false # true would reset the release notes and prerelease flag (created in "prepare")
+          prerelease: true
           remove_artifacts: false
           replaces_artifacts: true
           make_latest: false
@@ -1790,6 +1872,8 @@ jobs:
 
       - name: Keep only the newest rootfs builds in the cache
         if: ${{ !inputs.check_only }}
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: python3 scripts/rootfs_cache.py prune --keep 5
 
   #----------------------------------------------------------------------------
@@ -1802,10 +1886,16 @@ jobs:
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.prepare.outputs.board_matrix) }}
-    name: package-${{ matrix.chunk }} (${{ matrix.count }} boards)
+    name: package-${{ matrix.chunk }} (${{ matrix.count }} boards) · rootfs ${{ needs.prepare.outputs.rootfs_fp }}
     steps:
       - name: Checkout
         uses: @@ACTION_CHECKOUT@@
+
+      - name: Apply config profile
+        if: ${{ inputs.config_profile != '' }}
+        uses: ./.github/actions/apply-profile
+        with:
+          kernel_mode: ${{ inputs.kernel_mode }}
 
       - name: Prepare runner
         uses: ./.github/actions/prepare-runner
@@ -1877,10 +1967,12 @@ jobs:
             auto="false"
 
             mkdir -p "${overlay}/etc/modules.d"
-            cat artifacts/kernel/*.ext-modules.txt 2>/dev/null | while IFS='|' read -r kname name autoload mods; do
-              [[ "${autoload}" == "yes" && -n "${mods}" ]] || continue
-              echo "${mods}" | tr ',' '\n' >> "${overlay}/etc/modules.d/80-ext-${name}"
-            done || true
+            for manifest in artifacts/kernel/*.ext-modules.txt; do # nullglob: no manifest = no loop
+              while IFS='|' read -r kname name autoload mods; do
+                [[ "${autoload}" == "yes" && -n "${mods}" ]] || continue
+                echo "${mods}" | tr ',' '\n' >> "${overlay}/etc/modules.d/80-ext-${name}"
+              done < "${manifest}"
+            done
           elif [[ "${KERNEL_MODE}" == "release" ]]; then
             mkdir -p artifacts/kernel-meta "${overlay}/etc/modules.d"
             gh release download "kernel_${KERNEL_USAGE}" --repo "${GITHUB_REPOSITORY}" \
@@ -1932,7 +2024,7 @@ jobs:
         with:
           tag: ${{ needs.prepare.outputs.build_tag }}
           artifacts: ${{ env.PACKAGED_OUTPUTPATH }}/*
-          allow_updates: true
+          allow_updates: false # the notes are written once, in "finalize"
           remove_artifacts: false
           replaces_artifacts: true
           make_latest: false
@@ -1945,6 +2037,7 @@ jobs:
     runs-on: @@RUNS_ON_OPENWRT@@
     permissions:
       contents: write
+      actions: write # delete the config-profile artifact
     steps:
       - name: Write release notes
         env:
@@ -1954,7 +2047,10 @@ jobs:
           OWRT_REF: ${{ needs.prepare.outputs.ref }}
           OWRT_SHA: ${{ needs.prepare.outputs.sha }}
           KERNEL_MODE: ${{ inputs.kernel_mode }}
-          KERNEL_SIGN: ${{ needs.prepare.outputs.kernel_sign }}
+          SIGNATURE: ${{ needs.prepare.outputs.builder }}
+          PROFILE_URL: ${{ inputs.config_profile }}
+          PROFILE_MODE: ${{ needs.prepare.outputs.profile_mode }}
+          PROFILE_COMMIT: ${{ needs.prepare.outputs.profile_commit }}
           KERNELS: ${{ inputs.openwrt_kernel }}
           BOARD_COUNT: ${{ needs.prepare.outputs.board_count }}
           IP: ${{ inputs.openwrt_ip }}
@@ -1963,15 +2059,19 @@ jobs:
           CACHED: ${{ needs.prepare.outputs.rootfs_cached }}
           COMMITS: ${{ needs.prepare.outputs.ophub_commits }}
         run: |
-          sig=""
-          [[ "${KERNEL_MODE}" == "compile" ]] && sig="; signature: \`${KERNEL_SIGN}\`"
+          sig="banner image \`${SIGNATURE}\`"
+          [[ "${KERNEL_MODE}" == "compile" ]] && sig="kernel \`-${SIGNATURE}\`, ${sig}"
+          profile=""
+          [[ -n "${PROFILE_URL}" ]] && profile="- Config profile: \`${PROFILE_URL}\` (MODE=${PROFILE_MODE}, commit \`${PROFILE_COMMIT:0:12}\`)"
           rootfs="dibangun pada run ini"
           [[ "${CACHED}" == "true" ]] && rootfs="dipakai ulang dari cache"
           cat > notes.md <<EOF
           ### Informasi image OpenWrt
           - OpenWrt: \`${OWRT_REF}\` (commit \`${OWRT_SHA:0:12}\`), sumber stable resmi, dipaketkan dengan rantai OPHUB
           - Rootfs: ${rootfs} (sidik jari \`${FP}\`; config & daftar paket ada di Release \`rootfs_cache\`)
-          - Mode kernel: \`${KERNEL_MODE}\`; seri: \`${KERNELS}\`${sig}
+          - Mode kernel: \`${KERNEL_MODE}\`; seri: \`${KERNELS}\`
+          - Signature: ${sig}
+          ${profile}
           - Board pada build ini: ${BOARD_COUNT} (hasil package: ${RESULT})
           - IP bawaan: \`${IP}\`, user: \`root\`, password: \`password\`
           - Commit OPHUB yang dipakai: ${COMMITS}
@@ -1980,19 +2080,50 @@ jobs:
           ### Berkas
           - \`*.img.gz\`: image sistem per board
           EOF
-          gh release edit "${BUILD_TAG}" --notes-file notes.md --latest || true
+          sed -i '/^$/d' notes.md
+          # "latest" is what the online updater (luci-app-amlogic) follows: only a release that holds images
+          images="$(gh release view "${BUILD_TAG}" --json assets --jq '[.assets[].name | select(endswith(".img.gz"))] | length' || echo 0)"
+          if [[ "${images:-0}" -gt 0 ]]; then
+            gh release edit "${BUILD_TAG}" --notes-file notes.md --latest || true
+          else
+            gh release edit "${BUILD_TAG}" --notes-file notes.md || true
+          fi
+
+      # Packaging succeeded: the snapshot is no longer needed, delete it now instead of waiting for the
+      # 1-day retention. After a failure it stays, so "Re-run failed jobs" can still use it.
+      - name: Delete the config-profile snapshot
+        if: ${{ inputs.config_profile != '' && needs.package.result == 'success' }}
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          ids="$(gh api "repos/${GH_REPO}/actions/runs/${GITHUB_RUN_ID}/artifacts?name=config-profile" --jq '.artifacts[].id')" || ids=""
+          for id in ${ids}; do
+            gh api -X DELETE "repos/${GH_REPO}/actions/artifacts/${id}" && echo "Deleted artifact config-profile (${id})"
+          done
 ''',
     '.github/workflows/compile-kernel.yml': r'''#==============================================================================
 # Compile kernel (custom)  - rantai build kernel OPHUB + kustomisasi
 #
 # Kategori input (lihat docs/INPUTS.md):
-#   [DASAR]  apa yang dibuat      [KUSTOM-KERNEL] signature, modul, patch, config
-#   [LANJUT] pengaturan lanjutan (biarkan default)
+#   [DASAR]  apa yang dibuat (termasuk signature & config_profile)
+#   [KUSTOM-KERNEL] modul, patch, config      [LANJUT] pengaturan lanjutan (biarkan default)
 #
+# Alur: setup -> (check | build) -> cleanup
 # Mode check_only berhenti sebelum compile dan hanya memvalidasi modul/patch/config.
+#
+# config_profile (opsional): 1 URL repo Git berisi kustomisasi (struktur sama dengan config/).
+# Job setup mengkloningnya SEKALI dan menyimpannya sebagai artifact "config-profile"
+# (retensi 1 hari); job check/build hanya mengunduhnya; job cleanup menghapusnya bila build sukses.
+# Panduan: docs/CONFIG-PROFILE.md
+#
 # Dibuat oleh tools/sync_ophub.py dari workflow OPHUB. Kustomisasi permanen: config/kernel/.
 #==============================================================================
 name: Compile kernel (custom)
+
+# Judul run: seri kernel, signature, tujuan Release (+profil bila config_profile diisi).
+run-name: "${{ inputs.check_only && '[CEK] ' || '' }}Kernel ${{ inputs.kernel_version }} · ${{ startsWith(inputs.signature, '-') && inputs.signature || format('-{0}', inputs.signature || 'custom') }} · kernel_${{ inputs.kernel_usage }}${{ !inputs.upload_release && ' · artifact saja' || '' }}${{ inputs.config_profile != '' && ' · +profil' || '' }}"
 
 on:
   workflow_dispatch:
@@ -2022,12 +2153,17 @@ on:
         required: false
         default: true
         type: boolean
-      #---------------------------------------------------------------- [KUSTOM-KERNEL]
-      kernel_sign:
-        description: "[KUSTOM-KERNEL] Nama/signature kernel, mis. -nama => uname -r 6.12.x-nama"
+      signature:
+        description: "[DASAR] Signature kernel TANPA awalan '-': uname -r jadi 6.12.x-<isi> (sama dengan input signature di workflow Build OpenWrt). Huruf/angka/. _ -, maks 40."
         required: false
-        default: "-custom"
+        default: "custom"
         type: string
+      config_profile:
+        description: "[DASAR] (Opsional) Profil konfigurasi eksternal: https://github.com/USER/REPO[@branch_or_tag][:subdir]. Hanya folder kernel/ yang berpengaruh. Panduan: docs/CONFIG-PROFILE.md"
+        required: false
+        default: ""
+        type: string
+      #---------------------------------------------------------------- [KUSTOM-KERNEL]
       kernel_modules_extra:
         description: "[KUSTOM-KERNEL] Modul eksternal 'nama|git-url|ref|subdir|make-args|autoload|patches|kernel' dipisah ';'. Panduan: docs/EXTERNAL-MODULES.md"
         required: false
@@ -2116,6 +2252,8 @@ jobs:
     steps:
       - name: Checkout
         uses: @@ACTION_CHECKOUT@@
+        with:
+          persist-credentials: false
 
       - name: Validate inputs
         id: check
@@ -2123,12 +2261,61 @@ jobs:
           IN_CHECK_ONLY: ${{ inputs.check_only }}
           IN_KERNEL_VERSION: ${{ inputs.kernel_version }}
           IN_KERNEL_USAGE: ${{ inputs.kernel_usage }}
-          IN_KERNEL_SIGN: ${{ inputs.kernel_sign }}
+          IN_SIGNATURE: ${{ inputs.signature }}
+          IN_CONFIG_PROFILE: ${{ inputs.config_profile }}
           IN_KERNEL_MODULES_EXTRA: ${{ inputs.kernel_modules_extra }}
           IN_KERNEL_MODULES_REMOVE: ${{ inputs.kernel_modules_remove }}
           IN_KERNEL_PACKAGE: ${{ inputs.kernel_package }}
           ALL_KERNEL_VERSIONS: "@@KERNEL_VERSIONS_ALL@@"
         run: python3 scripts/check_inputs.py kernel
+
+      # The profile repository is cloned exactly once, here. check/build download this snapshot.
+      - name: Snapshot config profile (clone once)
+        id: profile
+        if: ${{ inputs.config_profile != '' }}
+        env:
+          PROFILE_URL: ${{ inputs.config_profile }}
+        run: python3 scripts/config_profile.py fetch --url "${PROFILE_URL}" --out "${RUNNER_TEMP}/config-profile.tar.gz"
+
+      - name: Upload config profile snapshot (1 day)
+        if: ${{ inputs.config_profile != '' }}
+        uses: @@ACTION_UPLOAD_ARTIFACT@@
+        with:
+          name: config-profile
+          path: ${{ runner.temp }}/config-profile.tar.gz
+          retention-days: 1
+          overwrite: true
+          if-no-files-found: error
+
+      # Applied here too only to fail fast on a broken profile (conflicts, bad scripts).
+      - name: Validate config profile
+        if: ${{ inputs.config_profile != '' }}
+        run: |
+          python3 scripts/config_profile.py apply --archive "${RUNNER_TEMP}/config-profile.tar.gz" \
+            --workspace "${GITHUB_WORKSPACE}" --kernel-mode compile
+
+      - name: Run description (job summary + annotation)
+        env:
+          IN_CHECK_ONLY: ${{ inputs.check_only }}
+          IN_KERNEL_VERSION: ${{ inputs.kernel_version }}
+          IN_KERNEL_USAGE: ${{ inputs.kernel_usage }}
+          IN_UPLOAD_RELEASE: ${{ inputs.upload_release }}
+          IN_SIGNATURE: ${{ inputs.signature }}
+          IN_CONFIG_PROFILE: ${{ inputs.config_profile }}
+          IN_KERNEL_MODULES_EXTRA: ${{ inputs.kernel_modules_extra }}
+          IN_KERNEL_MODULES_REMOVE: ${{ inputs.kernel_modules_remove }}
+          IN_KERNEL_CONFIG_EXTRA: ${{ inputs.kernel_config_extra }}
+          IN_MODULE_FAILURE: ${{ inputs.module_failure }}
+          IN_KERNEL_SOURCE: ${{ inputs.kernel_source }}
+          IN_KERNEL_TOOLCHAIN: ${{ inputs.kernel_toolchain }}
+          IN_KERNEL_PACKAGE: ${{ inputs.kernel_package }}
+          IN_CONFIG_FLAVOR: ${{ inputs.config_flavor }}
+          IN_DOCKER_IMAGE: ${{ inputs.docker_image }}
+          PLAN_SIGNATURE: ${{ steps.check.outputs.sign }}
+          PROFILE_MODE: ${{ steps.profile.outputs.mode }}
+          PROFILE_COMMIT: ${{ steps.profile.outputs.commit }}
+          PROFILE_ITEMS: ${{ steps.profile.outputs.items }}
+        run: python3 scripts/run_summary.py kernel
 
       - name: Record OPHUB commits
         run: |
@@ -2148,6 +2335,10 @@ jobs:
     steps:
       - name: Checkout
         uses: @@ACTION_CHECKOUT@@
+
+      - name: Apply config profile
+        if: ${{ inputs.config_profile != '' }}
+        uses: ./.github/actions/apply-profile
 
       - name: Check modules, patches and kernel config (no compile)
         env:
@@ -2185,6 +2376,10 @@ jobs:
       - name: Checkout
         uses: @@ACTION_CHECKOUT@@
 
+      - name: Apply config profile
+        if: ${{ inputs.config_profile != '' }}
+        uses: ./.github/actions/apply-profile
+
       - name: Prepare runner
         uses: ./.github/actions/prepare-runner
         with:
@@ -2219,6 +2414,7 @@ jobs:
             ${{ steps.kernel.outputs.output_path }}/*.ext-modules.txt
           retention-days: 7
           if-no-files-found: error
+          overwrite: true # "Re-run failed jobs" uploads the same name again
 
       - name: Prepare release
         if: ${{ inputs.upload_release }}
@@ -2238,7 +2434,7 @@ jobs:
         with:
           tag: kernel_${{ inputs.kernel_usage }}
           artifacts: ${{ steps.kernel.outputs.output_path }}/*.tar.gz
-          allow_updates: true
+          allow_updates: false # keep the release notes written in "Prepare release"
           remove_artifacts: false
           replaces_artifacts: true
           make_latest: false
@@ -2254,10 +2450,37 @@ jobs:
         run: |
           shopt -s nullglob
           files=()
-          for f in "${OUT}"/*.ext-modules.txt; do
-            [[ -s "${f}" ]] && files+=("${f}")
+          for tarball in "${OUT}"/*.tar.gz; do
+            version="$(basename "${tarball}" .tar.gz)"
+            [[ "${version}" == deb-* ]] && continue
+            if [[ -s "${OUT}/${version}.ext-modules.txt" ]]; then
+              files+=("${OUT}/${version}.ext-modules.txt")
+            else
+              # this build has no external modules: drop the manifest of an older build of the same version
+              gh release delete-asset "${TAG}" "${version}.ext-modules.txt" --yes >/dev/null 2>&1 || true
+            fi
           done
           [[ ${#files[@]} -gt 0 ]] && gh release upload "${TAG}" "${files[@]}" --clobber || true
+
+  # Build succeeded: delete the config-profile snapshot now instead of waiting for the 1-day retention.
+  # After a failure it stays, so "Re-run failed jobs" can still use it.
+  cleanup:
+    needs: build
+    if: ${{ inputs.config_profile != '' && needs.build.result == 'success' }}
+    runs-on: @@RUNS_ON_OPENWRT@@
+    permissions:
+      actions: write # delete the config-profile artifact
+    steps:
+      - name: Delete the config-profile snapshot
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          ids="$(gh api "repos/${GH_REPO}/actions/runs/${GITHUB_RUN_ID}/artifacts?name=config-profile" --jq '.artifacts[].id')" || ids=""
+          for id in ${ids}; do
+            gh api -X DELETE "repos/${GH_REPO}/actions/artifacts/${id}" && echo "Deleted artifact config-profile (${id})"
+          done
 ''',
     '.gitignore': r'''__pycache__/
 *.pyc
@@ -2267,7 +2490,7 @@ output/
 artifacts/
 *.zip
 ''',
-    'VERSION': r'''1.1.0
+    'VERSION': r'''2.0.0
 ''',
     'CHANGELOG.md': r'''# Changelog
 
@@ -2275,6 +2498,37 @@ Format versi mengikuti [Semantic Versioning (SemVer)](https://semver.org/): `MAJ
 - **MAJOR** (`X.0.0`): perubahan arsitektur besar atau breaking change pada struktur config/workflow.
 - **MINOR** (`1.X.0`): penambahan fitur baru, dukungan workflow baru, atau peningkatan kompatibilitas tanpa mematahkan config lama.
 - **PATCH** (`1.0.X`): perbaikan bug, penyesuaian minor skrip/dokumentasi, atau perbaikan kegagalan build.
+
+## [2.0.0]
+### Perubahan yang mematahkan (breaking)
+- **Input `kernel_sign` dan `builder_name` dihapus** dari workflow *Build OpenWrt stable system image*; diganti satu input `signature` (kategori `[DASAR]`, **tanpa awalan `-`**, bawaan `custom`). Nilainya menjadi signature kernel (`-<signature>`, `uname -r` `6.12.x-<signature>`) **dan** nama pembuat pada banner image. Di workflow *Compile kernel (custom)* `kernel_sign` juga diganti `signature`. Pemanggilan `workflow_dispatch` lewat API/CLI yang masih mengirim input lama ditolak GitHub; ganti `kernel_sign=-nama` dengan `signature=nama`. Jumlah input workflow image tetap 23 (batas 25).
+
+### Ditambahkan
+- **`config_profile`: profil konfigurasi dari repo Git eksternal** (`https://github.com/USER/REPO[@branch_or_tag][:subdir]`) di *Build OpenWrt* dan *Compile kernel*, tanpa menyentuh `config/` di repo ini. Struktur meniru `config/` (`profile.env`, `openwrt/`, `image-files/`, `kernel/`). `MODE=append` (bawaan): file teks digabung, folder di-merge, `diy-part*.sh` disimpan terpisah sebagai `diy-part*.extra.sh` dan dijalankan setelah skrip bawaan (aman dari `set -e` / `exit 0`); `MODE=replace`: file/folder profil menggantikan pasangannya. Skrip di `etc/uci-defaults/*` otomatis `+x`. Panduan: `docs/CONFIG-PROFILE.md`. Skrip baru `scripts/config_profile.py` (`fetch` / `apply`), format URL divalidasi di `scripts/check_inputs.py`.
+- **Snapshot profil berupa artifact `config-profile` (retensi 1 hari)**: repo profil di-clone **sekali** di `prepare` / `setup`; semua job lain hanya mengunduh dan menerapkan artifact lewat composite action baru `apply-profile` (tidak ada `git clone` ulang), sehingga commit/force-push ke repo profil di tengah build tidak membuat job tidak konsisten. Di `prepare` profil diterapkan **sebelum** sidik jari rootfs dihitung; `diy-part*.extra.sh` ikut sidik jari. Artifact dihapus langsung saat build sukses (step di job `finalize` yang sudah ada; job `cleanup` baru di *Compile kernel*); bila gagal tersisa maksimal 1 hari untuk **Re-run failed jobs**.
+- **Judul run (`run-name`) informatif** untuk kedua workflow: versi OpenWrt / seri kernel, board, kernel, signature, `[CEK]` untuk `check_only`, `+profil` bila ada profil. Catatan: `run-name` hanya bisa memakai konteks `github`/`inputs` dan dihitung saat run dibuat, jadi sidik jari rootfs tidak bisa masuk judul; ia tampil di nama job `package-*`, anotasi, *Job summary*, dan catatan Release.
+- **Deskripsi run** (`scripts/run_summary.py`): *Job summary* + anotasi berisi OpenWrt, board, kernel, signature, sidik jari rootfs (dipakai ulang / dibangun), isi `extra_*`, `uci_defaults_inline`, `kernel_modules_extra`, `kernel_modules_remove`, `kernel_config_extra`, serta commit/mode/isi config profile; input kosong hanya disebut dalam satu baris.
+- **Workflow `delete-older-releases-workflows.yml`** (`ophub/delete-releases-workflows@main`): membersihkan Release/Tag lama dan riwayat workflow runs lama (*Build OpenWrt*, *Compile kernel*, *CI*). `releases_keep_keyword` bawaan `rootfs_cache/kernel_` melindungi cache rootfs dan kernel kustom. Berjalan tiap Minggu 03:00 UTC (nilai bawaan) dan manual.
+- **Tes baru** (`tests/test_config_profile.py`, tambahan di `tests/test_openwrt_tools.py`): parser URL, `fetch`/`apply` dengan repo Git lokal (append, replace, ref, subdir, force-push setelah snapshot, symlink, CRLF), sidik jari, validasi input, urutan `diy-part*`, struktur workflow, dan regresi untuk setiap perbaikan di bawah.
+
+### Diperbaiki
+- **`make -j1` yang berhasil tetap dianggap gagal (`scripts/openwrt-build.sh`, stage `compile`)**: kode keluar build paralel yang gagal tidak di-reset sebelum ulangan `make -j1 V=s`, sehingga ulangan yang **sukses** tetap mengembalikan gagal dan rootfs berjam-jam terbuang. 
+- **Nilai berawalan `-` memecahkan argparse**: `extra_packages=-ppp`, `extra_config=-CONFIG_X`, `kernel_config_extra=-CONFIG_X` (cara hapus yang didokumentasikan) berhenti dengan `expected one argument`. Semua pemanggilan memakai bentuk `--opsi="${NILAI}"` (`openwrt-build.sh`, `kernel_prepare.sh`, `kernel_post.sh`, workflow).
+- **Upload ke Release menimpa metadata (`allow_updates: true`)**: `ophub/upload-to-releases` mengirim ulang `body` kosong dan `prerelease=false`, sehingga catatan Release terhapus dan `rootfs_cache` berubah dari prerelease menjadi rilis biasa. Sekarang `allow_updates: false` (Release dibuat di `prepare`); `prepare` juga memulihkan catatan + flag prerelease `rootfs_cache` yang sudah terlanjur berubah.
+- **`openwrt_size` lolos validasi tetapi gagal berjam-jam kemudian**: `remake` mensyaratkan rootfs >= 1024 MiB dan menerima `boot/rootfs`. `check_inputs.py` kini memvalidasi sama persis (`512` ditolak di detik pertama, `512/2048` diterima).
+- **Branch OpenWrt bergeser antara `prepare` dan `rootfs`**: sidik jari memuat commit lama sementara rootfs membangun commit baru. `rootfs` kini checkout commit yang sama dengan sidik jari (`OWRT_SHA`).
+- **Sidik jari rootfs gagal pada symlink (`scripts/rootfs_cache.py`)**: `files/` berisi symlink yang targetnya tidak ada di runner (mis. `etc/localtime`) membuat `os.stat` error; target symlink kini ikut di-hash (symlink folder juga).
+- **Artifact bentrok saat re-run**: unggahan artifact `kernel-<seri>`, `ext-module-logs-<seri>` memakai `overwrite: true` agar **Re-run failed jobs** tidak gagal karena nama artifact sudah ada.
+- **Manifest modul usang di Release `kernel_<usage>`**: build baru tanpa modul eksternal untuk versi yang sama tidak menghapus `<versi>.ext-modules.txt` lama; kini dihapus.
+- **`cat artifacts/kernel/*.ext-modules.txt` tanpa berkas** (dengan `nullglob`) membaca stdin; diganti perulangan.
+- **Release ditandai "latest" walau tanpa image**: `--latest` hanya bila Release berisi `*.img.gz` (update online luci-app-amlogic mengikuti Release terbaru).
+- **`feed` ganda di `sources.txt` / `extra_sources`**: definisi pertama menang sedangkan entri lain (paket, modul, config) definisi terakhir menang. Kini konsisten (terakhir menang) sehingga profil `append` dapat menimpa feed bawaan.
+
+### Diubah
+- **Pengerasan**: job `rootfs` (yang menjalankan `diy-part*.sh`, bisa dari profil) tidak lagi menerima `GH_TOKEN` pada level job (hanya pada step yang memanggil `gh`) dan checkout memakai `persist-credentials: false`.
+- Nama job `package-*` memuat sidik jari rootfs; step "Build plan" diganti `scripts/run_summary.py`.
+- Generator: token `ACTION_*` baru dipakai `apply-profile`; `BUILDER_VERSION` 2.0.0; file generated baru `.github/actions/apply-profile/action.yml`, `.github/workflows/delete-older-releases-workflows.yml`, `scripts/config_profile.py`, `scripts/run_summary.py`, `docs/CONFIG-PROFILE.md`, `tests/test_config_profile.py`.
+- Docs: `INPUTS.md` (input baru, aturan bentrok, judul & deskripsi run), `HOW-IT-WORKS.md`, `EXTERNAL-MODULES.md`, `CONFIG-PROFILE.md` (baru), README.
 
 ## [1.1.0]
 ### Diperbaiki
@@ -2314,7 +2568,7 @@ Format versi mengikuti [Semantic Versioning (SemVer)](https://semver.org/): `MAJ
 ''',
     'README.md': r'''# OpenWrt Stable × OPHUB Builder
 
-Bangun **image OpenWrt versi stable resmi 25.12+ berbasis `apk`** (`latest-stable`, `v25.12.6`, `openwrt-25.12`) — **Builder v1.1.0** untuk STB/board Amlogic · Rockchip · Allwinner dengan rantai build **OPHUB**, **tanpa memodifikasi fork OPHUB**. Repo ini hanya berisi workflow, skrip, dan file konfigurasi; semua kode OPHUB dipanggil langsung:
+Bangun **image OpenWrt versi stable resmi 25.12+ berbasis `apk`** (`latest-stable`, `v25.12.6`, `openwrt-25.12`) — **Builder v2.0.0** untuk STB/board Amlogic · Rockchip · Allwinner dengan rantai build **OPHUB**, **tanpa memodifikasi fork OPHUB**. Repo ini hanya berisi workflow, skrip, dan file konfigurasi; semua kode OPHUB dipanggil langsung:
 
 | Komponen OPHUB | Dipakai sebagai |
 |---|---|
@@ -2342,18 +2596,27 @@ cache rootfs di `rootfs_cache`.
   **`release`** (kernel dari Release repo ini), **`ophub`** (kernel resmi OPHUB). Rootfs identik dipakai ulang otomatis.
 - **Compile kernel (custom)**: hanya compile kernel OPHUB dengan signature, modul eksternal, penghapusan modul,
   dan perubahan config kernel.
+- **Delete older Releases and workflow runs**: pembersihan berkala Release/Tag dan riwayat run lama
+  (`ophub/delete-releases-workflows`); Release `rootfs_cache` dan `kernel_` dilindungi. Tiap Minggu atau manual.
 - **CI (tes dan pemeriksaan statis)**: ±1 menit, berjalan otomatis saat skrip/tes berubah (lihat *Pengujian lokal*).
 
 Setiap input diberi tag kategori `[DASAR] [ROOTFS] [KERNEL] [KUSTOM-KERNEL] [IMAGE] [LANJUT]`; arti, kapan
 berlaku, dan aturan bentrok ada di **`docs/INPUTS.md`**.
 
+**Satu signature** (`signature`, tanpa awalan `-`) menamai kernel (`uname -r` = `6.12.x-<signature>`) sekaligus banner
+image. **Config profile** (`config_profile`): satu URL repo Git (`https://github.com/USER/REPO[@branch_or_tag][:subdir]`)
+berisi kustomisasi yang meniru folder `config/`, tanpa menyentuh file default di repo ini (`docs/CONFIG-PROFILE.md`).
+Judul tiap run memuat versi, board, kernel, dan signature; deskripsi lengkap (isi `extra_*`, profil, sidik jari rootfs)
+ada di *Job summary* dan anotasi halaman run.
+
 ## Dokumentasi
 
 | Berkas | Isi |
 |---|---|
-| `docs/INPUTS.md` | referensi semua input, aturan bentrok, resep run umum |
+| `docs/INPUTS.md` | referensi semua input, aturan bentrok, resep run umum, judul & deskripsi run |
+| `docs/CONFIG-PROFILE.md` | `config_profile`: format URL, struktur repo profil, `MODE=append`/`replace`, snapshot artifact, keamanan |
 | `docs/EXTERNAL-MODULES.md` | modul kernel eksternal, cara modul dibangun, patch + syarat versi, `module_failure`, pemecahan masalah, katalog contoh (OAF, AmneziaWG, RTL8189FS, r8125, Wi-Fi USB Realtek) |
-| `docs/HOW-IT-WORKS.md` | alur job, Release yang dibuat, pakai ulang rootfs, ketahanan terhadap kegagalan, mode cek saja, pencatatan commit OPHUB |
+| `docs/HOW-IT-WORKS.md` | alur job, config profile, Release yang dibuat, pakai ulang rootfs, pembersihan berkala, ketahanan terhadap kegagalan, mode cek saja, pencatatan commit OPHUB |
 | `docs/boards.txt` | daftar board dan tag kernelnya (dibuat otomatis) |
 
 ## Kustomisasi permanen (`config/`)
@@ -2366,6 +2629,8 @@ config/
 └─ kernel/        modules.txt · modules-remove.txt · config.fragment
                   patches/ (patch SOURCE KERNEL) · external/ (source modul lokal)
 ```
+
+Kustomisasi yang sama bisa datang dari repo lain lewat input `config_profile` (lihat `docs/CONFIG-PROFILE.md`).
 
 Tentang file config OpenWrt: config snapshot OPHUB tidak dipakai. `scripts/openwrt_config.py` menyusun `.config`
 minimal (target armsr/armv8, rootfs tar.gz, paket pilihan) lalu `make defconfig` melengkapi dependensinya untuk
@@ -2427,26 +2692,27 @@ dengan pesan jelas bila OPHUB berubah tak terduga.
 
 ## Versioning (SemVer)
 
-Versi builder dicatat pada file `VERSION` (1.1.0) dan riwayat perubahannya pada `CHANGELOG.md`:
+Versi builder dicatat pada file `VERSION` (2.0.0) dan riwayat perubahannya pada `CHANGELOG.md`:
 
-- Naik PATCH (`1.1.x`) untuk perbaikan bug / penyesuaian skrip kecil.
-- Naik MINOR (`1.x.0`) untuk penambahan fitur baru atau perubahan workflow yang kompatibel.
-- Naik MAJOR (`x.0.0`) untuk perubahan arsitektur / breaking change.
+- Naik PATCH (`2.0.x`) untuk perbaikan bug / penyesuaian skrip kecil.
+- Naik MINOR (`2.x.0`) untuk penambahan fitur baru atau perubahan workflow yang kompatibel.
+- Naik MAJOR (`x.0.0`) untuk perubahan arsitektur / breaking change (termasuk input workflow yang dihapus/diganti).
 
 ## Struktur repo
 
 ```text
-.github/workflows/   build-openwrt-image.yml · compile-kernel.yml · ci.yml
-.github/actions/     prepare-runner · kernel-build
-scripts/             skrip bantu (validasi input, board, rootfs cache, build, kernel, modul, diagnosis, repack ...)
-tests/               tes unit (kbuild mini, diagnosis log, audit kmod)
+.github/workflows/   build-openwrt-image.yml · compile-kernel.yml · delete-older-releases-workflows.yml · ci.yml
+.github/actions/     prepare-runner · kernel-build · apply-profile
+scripts/             skrip bantu (validasi input, config profile, board, rootfs cache, build, kernel, modul, diagnosis, repack, ringkasan run ...)
+tests/               tes unit (kbuild mini, diagnosis log, audit kmod, config profile, struktur workflow)
 config/              kustomisasi Anda
 docs/                dokumentasi (+ boards.txt otomatis)
 tools/sync_ophub.py  generator / sinkronisasi (sumber kebenaran file generated)
 VERSION              versi builder saat ini (SemVer)
 CHANGELOG.md         catatan perubahan tiap versi
 ```
-''', 'config/image-files/README.md': r'''# image-files
+''',
+    'config/image-files/README.md': r'''# image-files
 
 Isi folder ini disalin ke **root filesystem image** pada tahap *packaging* OPHUB
 (input `openwrt_files` milik action OPHUB), setelah rootfs OpenWrt diekstrak dan
@@ -2467,7 +2733,8 @@ Buat berkas `etc/modprobe.d/blacklist-r8169.conf` di folder ini dengan isi satu 
 ```
 blacklist r8169
 ```
-''', 'config/kernel/config.fragment': r'''# =============================================================================
+''',
+    'config/kernel/config.fragment': r'''# =============================================================================
 # config.fragment - ubah opsi .config kernel OPHUB (template config-<seri>)
 # =============================================================================
 # Diterapkan ke template resmi OPHUB (ophub/kernel -> kernel-config/release/<flavor>)
@@ -2491,7 +2758,8 @@ blacklist r8169
 #   CONFIG_R8169=m          -> r8125: jadikan r8169 modul agar bisa dihapus/blacklist
 #   (AmneziaWG/OAF)         -> butuh fitur netfilter/conntrack/UDP tunnel/crypto aktif; periksa dulu dengan
 #                              zcat /proc/config.gz di STB, tambahkan hanya yang benar-benar kurang.
-''', 'config/kernel/external/README.md': r'''# external
+''',
+    'config/kernel/external/README.md': r'''# external
 
 Taruh source modul kernel eksternal milik sendiri di sini, satu folder per modul, lalu
 daftarkan di `../modules.txt`:
@@ -2503,7 +2771,7 @@ mylocal | local:config/kernel/external/mylocal
 Folder harus berisi `Makefile` (atau `Kbuild`) bergaya out-of-tree, mis.
 `obj-m += mylocal.o`. Untuk sumber dari git cukup tulis URL-nya di `modules.txt`.
 ''',
-'config/kernel/modules-remove.txt': r'''# =============================================================================
+    'config/kernel/modules-remove.txt': r'''# =============================================================================
 # modules-remove.txt - modul BAWAAN kernel yang ingin dihapus dari paket modules
 # =============================================================================
 # Satu pola per baris (atau pisah spasi/koma; di input `kernel_modules_remove`).
@@ -2523,7 +2791,8 @@ Folder harus berisi `Makefile` (atau `Kbuild`) bergaya out-of-tree, mis.
 # Bila r8169 ternyata built-in (=y) di kernel, modul tidak ada untuk dihapus:
 # ubah dulu menjadi modul lewat config.fragment (CONFIG_R8169=m).
 # r8169
-''', 'config/kernel/modules.txt': r'''# =============================================================================
+''',
+    'config/kernel/modules.txt': r'''# =============================================================================
 # modules.txt - modul kernel EKSTERNAL (out-of-tree) yang ikut di-compile
 # =============================================================================
 # Dibangun setelah kernel OPHUB selesai dikompilasi, memakai toolchain & source tree
@@ -2573,7 +2842,8 @@ rtl8189fs | https://github.com/gustiarto/rtl8189fs-armbian.git | 786a5816 | | CO
 # [5] Contoh Wi-Fi USB Realtek (RTL8811CU/8821CU) - cek dulu driver bawaan rtw88
 #     (CONFIG_RTL8821CU=m ditambahkan otomatis bila Makefile-nya memakai obj-$(CONFIG_RTL8821CU))
 # rtl8821cu | https://github.com/morrownr/8821cu-20210916.git | main | | CONFIG_PLATFORM_I386_PC=n CONFIG_PLATFORM_ARM64_RPI=y | yes
-''', 'config/kernel/patches/README.md': r'''# patches
+''',
+    'config/kernel/patches/README.md': r'''# patches
 
 Patch kernel kustom (`*.patch`, format `patch -p1`) yang diterapkan ke source kernel
 sebelum kompilasi (mekanisme `kernel_patch` + `auto_patch` milik OPHUB).
@@ -2587,8 +2857,9 @@ patches/
 
 Jika tidak ada file `*.patch`, langkah ini dilewati otomatis. Hapus file `.gitkeep`/README
 ini tidak perlu; hanya file berakhiran `.patch` yang dihitung.
-''', 'config/kernel/patches/common-kernel-patches/.gitkeep': '',
-'config/openwrt/diy-part1.sh': r'''#!/bin/bash
+''',
+    'config/kernel/patches/common-kernel-patches/.gitkeep': r'''''',
+    'config/openwrt/diy-part1.sh': r'''#!/bin/bash
 # =============================================================================
 # diy-part1.sh - dijalankan di dalam direktori source OpenWrt SEBELUM
 # `scripts/feeds update`. Cocok untuk mengubah feeds.conf.default.
@@ -2599,7 +2870,8 @@ cd "${OWRT_DIR:-.}"
 
 # Contoh: tambah feed lewat shell (alternatif dari sources.txt)
 # echo 'src-git mypackages https://github.com/USER/openwrt-packages;main' >> feeds.conf.default
-''', 'config/openwrt/diy-part2.sh': r'''#!/bin/bash
+''',
+    'config/openwrt/diy-part2.sh': r'''#!/bin/bash
 # =============================================================================
 # diy-part2.sh - dijalankan SETELAH feeds di-install dan .config disusun,
 # SEBELUM `make defconfig`. Cocok untuk patch source, ganti default, dsb.
@@ -2613,7 +2885,8 @@ cd "${OWRT_DIR:-.}"
 
 # Contoh: ubah zona waktu bawaan
 # sed -i "s/timezone='UTC'/timezone='WIB-7'/" package/base-files/files/bin/config_generate
-''', 'config/openwrt/files/etc/uci-defaults/99-example.sample': r'''#!/bin/sh
+''',
+    'config/openwrt/files/etc/uci-defaults/99-example.sample': r'''#!/bin/sh
 # =============================================================================
 # CONTOH uci-defaults. Ganti nama file menjadi mis. 99-custom (tanpa .sample)
 # agar ikut masuk ke image. Skrip dijalankan SEKALI saat boot pertama oleh OpenWrt
@@ -2640,7 +2913,8 @@ uci set firewall.@zone[1].input='ACCEPT'
 uci commit firewall
 
 exit 0
-''', 'config/openwrt/packages.txt': r'''# =============================================================================
+''',
+    'config/openwrt/packages.txt': r'''# =============================================================================
 # packages.txt - daftar paket default image (dipakai semua build OpenWrt 25.12+)
 # -----------------------------------------------------------------------------
 # Sintaks (pisah dengan spasi / koma / baris baru):
@@ -2719,7 +2993,8 @@ wpad-basic-mbedtls iw kmod-cfg80211 wireless-regdb
 # openssh-sftp-server
 # luci-app-nlbwmon luci-app-sqm luci-app-banip
 # -luci-i18n-base-zh-cn -luci-i18n-firewall-zh-cn
-''', 'config/openwrt/seed.config': r'''# =============================================================================
+''',
+    'config/openwrt/seed.config': r'''# =============================================================================
 # seed.config - konfigurasi MINIMAL untuk OpenWrt stable 25.12+ (armsr/armv8 + apk)
 # -----------------------------------------------------------------------------
 # Hanya berisi hal yang wajib agar cocok dengan ekosistem OPHUB:
@@ -2745,7 +3020,8 @@ CONFIG_TARGET_ROOTFS_TARGZ=y
 # CONFIG_IB is not set
 # CONFIG_SDK is not set
 # CONFIG_MAKE_TOOLCHAIN is not set
-''', 'config/openwrt/sources.txt': r'''# =============================================================================
+''',
+    'config/openwrt/sources.txt': r'''# =============================================================================
 # sources.txt - feed / repo paket tambahan (pihak ketiga)
 # -----------------------------------------------------------------------------
 # Format (satu per baris, atau dipisah ';' di input `extra_sources`):
@@ -2766,7 +3042,8 @@ pkg OpenAppFilter https://github.com/destan19/OpenAppFilter.git master
 # AmneziaWG: feed resmi berisi amneziawg-tools, luci-proto-amneziawg, kmod-amneziawg.
 # Periksa URL-nya; pasangan modul kernelnya ada di config/kernel/modules.txt [2].
 feed amnezia https://github.com/amnezia-vpn/amneziawg-openwrt
-''', 'docs/EXTERNAL-MODULES.md': r'''# Modul kernel eksternal, patch, dan paket pendamping (pengguna lanjut)
+''',
+    'docs/EXTERNAL-MODULES.md': r'''# Modul kernel eksternal, patch, dan paket pendamping (pengguna lanjut)
 
 Menambah modul kernel eksternal **bukan** sekadar "tambah modul". Selalu ada tiga lapisan yang harus Anda
 putuskan sendiri; workflow tidak menebak dan tidak menambah paket secara diam-diam.
@@ -3046,7 +3323,7 @@ usb-modeswitch
 | `error: implicit declaration`, `has no member named`, `too many arguments` | API kernel berubah; kode modul lebih lama dari kernel | Patch bersyarat, ref yang lebih baru, atau batasi kolom `kernel` (mis. `=6.12`) |
 | `[-Werror=...]`, `all warnings being treated as errors` | Peringatan compiler dijadikan error | `KCFLAGS=-Wno-error` di `make_args`. Bila Kbuild modul sendiri memuat `-Werror` (`ccflags-y`), flag itu datang setelah `KCFLAGS` dan menang: hapus lewat patch |
 | `modpost: ... undefined!` | Simbol kernel tidak tersedia (opsi kernel mati) | Aktifkan opsi lewat `kernel_config_extra` / `config.fragment` |
-| `vermagic '...' != kernel '...'` | Modul tidak dibangun terhadap kernel yang sama | Periksa `kernel_sign` dan jangan memakai `.ko` prebuilt |
+| `vermagic '...' != kernel '...'` | Modul tidak dibangun terhadap kernel yang sama | Periksa `signature` dan jangan memakai `.ko` prebuilt |
 | `ERROR: package/feeds/<feed>/kmod-xxx failed to build` (job rootfs) | `kmod-*` pihak ketiga dikompilasi untuk kernel OpenWrt stok (hasilnya dibuang) | Hapus `kmod-xxx` dari `packages.txt` bila tidak dibutuhkan paket lain (audit di log: `audit-kmod`); modul asli lewat `modules.txt` |
 | Job gagal setelah berjam-jam | Kegagalan di akhir (modul eksternal / paket rootfs) | Perbaiki lalu jalankan ulang: ccache disimpan walau gagal, jadi re-run jauh lebih cepat |
 
@@ -3075,7 +3352,7 @@ usb-modeswitch
 - `[ OK ] <modul>: N module(s) -> nama [kbuild]` = `.ko` terbentuk; mode `native` / `kbuild -> native fallback`
   menunjukkan jalur yang dipakai.
 - `== Ringkasan modul eksternal ==`: satu baris per modul (OK / GAGAL); tabel yang sama ada di *Job summary*.
-- `vermagic ... != kernel`: modul tidak dibangun terhadap kernel yang sama (periksa `kernel_sign`).
+- `vermagic ... != kernel`: modul tidak dibangun terhadap kernel yang sama (periksa `signature`).
 - Hasil akhir: `modules-<versi>.tar.gz` -> folder `kernel/extra/<modul>/` (syarat `remake` OPHUB agar
   `/lib/modules/<kname>/` tetap hanya memiliki 1 direktori tingkat atas `kernel/`, lalu seluruh `.ko` otomatis
   di-symlink oleh `remake`).
@@ -3091,14 +3368,31 @@ prepare ──► check-kernel   (hanya check_only + compile)
         └─► package        (matrix per kelompok board) ──► finalize
 ```
 
-- **prepare**: resolusi versi OpenWrt (+ commit-nya), validasi input, pemilihan board, pencatatan commit OPHUB,
-  sidik jari rootfs + pencarian cache, ringkasan rencana, pembuatan Release (kecuali `check_only`).
+- **prepare**: resolusi versi OpenWrt (+ commit-nya), validasi input, snapshot `config_profile` (bila diisi),
+  pemilihan board, pencatatan commit OPHUB, sidik jari rootfs + pencarian cache, deskripsi run, pembuatan Release
+  (kecuali `check_only`).
 - **kernel**: kernel OPHUB dikompilasi, lalu kustomisasi (modul eksternal, penghapusan modul, repack).
 - **rootfs**: OpenWrt stable dikompilasi dari source memakai `.config` minimal (`seed.config` + `packages.txt`).
 - **package**: rantai OPHUB (`remake`) membungkus rootfs + kernel menjadi image `*.img.gz` per board.
 
 Workflow **Compile kernel (custom)** memakai tahap *kernel* yang sama (composite action `kernel-build`) tanpa rootfs
-dan image.
+dan image: `setup` -> `check` | `build` -> `cleanup`.
+
+## Config profile
+
+`config_profile` (repo Git eksternal, lihat `CONFIG-PROFILE.md`) di-clone **satu kali** di job awal dan dibagikan ke
+job lain sebagai artifact `config-profile` (retensi 1 hari), sehingga commit/force-push ke repo profil di tengah build
+tidak berpengaruh. Artifact dihapus langsung saat build sukses (step di `finalize`; job `cleanup` di *Compile kernel*);
+bila gagal tersisa maksimal 1 hari untuk **Re-run failed jobs**. Pada `prepare` profil diterapkan sebelum sidik jari
+rootfs dihitung. `diy-part*.extra.sh` dari profil dijalankan oleh `scripts/openwrt-build.sh` setelah skrip bawaannya.
+
+## Pembersihan berkala
+
+Workflow `delete-older-releases-workflows.yml` (`ophub/delete-releases-workflows`) menghapus Release/Tag lama dan
+riwayat workflow runs lama (*Build OpenWrt*, *Compile kernel*, *CI*). Release yang tag-nya memuat `rootfs_cache`
+atau `kernel_` **tidak pernah dihapus**. Berjalan tiap Minggu 03:00 UTC dan bisa dijalankan manual; hapus blok
+`schedule:` bila hanya ingin manual. Release lain (image bulanan dan Release manual) dihitung "terbaru" dan yang lebih
+lama dari batas `releases_keep_latest` (bawaan 5) dihapus; lindungi Release manual dengan memberi tag yang memuat keyword.
 
 ## Tiga cara mendapatkan kernel (`kernel_mode`)
 
@@ -3131,12 +3425,15 @@ rootfs OpenWrt + kernel ──► remake OPHUB: hapus /lib/modules/*, ekstrak mo
 ## Pakai ulang rootfs
 
 Rootfs punya **sidik jari** dari semua yang memengaruhinya: commit OpenWrt, `seed.config`, `packages.txt`,
-`sources.txt`, `diy-part*.sh`, `config/openwrt/files/**`, input `extra_*`/`uci_defaults_inline`/`openwrt_ip`,
-commit `luci-app-amlogic` dan tiap sumber pihak ketiga, serta logika build repo ini. Sidik jari sama = rootfs
+`sources.txt`, `diy-part*.sh` (termasuk `*.extra.sh` dari profil), `config/openwrt/files/**` (isi, izin eksekusi, dan
+target symlink), input `extra_*`/`uci_defaults_inline`/`openwrt_ip`, commit `luci-app-amlogic` dan tiap sumber pihak
+ketiga, serta logika build repo ini. Semuanya dihitung **setelah** `config_profile` diterapkan. Commit OpenWrt yang
+dihitung juga yang dibangun: bila branch bergeser antara `prepare` dan `rootfs`, job `rootfs` kembali ke commit itu. Sidik jari sama = rootfs
 lama dipakai (hemat 3-5 jam); beda = dibangun ulang otomatis.
 
-- **Tidak** memengaruhi sidik jari (jadi tidak memicu rebuild): `openwrt_board`, `openwrt_kernel`, `kernel_sign`,
-  modul kernel, `config/kernel/**`, `config/image-files/**`, `builder_name`, `openwrt_size`.
+- **Tidak** memengaruhi sidik jari (jadi tidak memicu rebuild): `openwrt_board`, `openwrt_kernel`, `signature`,
+  modul kernel, `config/kernel/**`, `config/image-files/**`, `openwrt_size` (termasuk bagian `kernel/` dan
+  `image-files/` dari profil).
 - Tidak terdeteksi: feed resmi OpenWrt yang berubah sementara ref/commit tetap sama -> pakai `rootfs_reuse=rebuild`.
 - Mengganti `kernel_mode` ke/dari `ophub` memicu rebuild (alamat repo kernel ikut tertanam di image).
 
@@ -3153,6 +3450,7 @@ Compile kernel dan rootfs masing-masing bisa memakan 2-3 jam. Karena kegagalan s
 | **Audit `kmod-*` rootfs** | saat `defconfig` (juga pada `check_only`): peringatan untuk `kmod-*` pihak ketiga yang diminta eksplisit tetapi tidak dibutuhkan paket lain |
 | **Ringkasan kegagalan** | *Job summary* berisi tabel modul, saran, dan 25 baris log (kernel); paket gagal + error compiler pertama (rootfs) |
 | **Artifact log** | log build modul yang gagal diunggah sebagai `ext-module-logs-<seri>` (retensi 7 hari) |
+| **Retry `make -j1`** | bila build paralel gagal karena race, ulangan `make -j1 V=s` yang **berhasil** kini dianggap sukses (rootfs tidak dibuang) |
 
 Catatan:
 
@@ -3164,8 +3462,8 @@ Catatan:
 ### Mengulang hanya yang gagal
 
 - **Re-run failed jobs** (halaman run): job yang sudah sukses, mis. kernel, tidak dikompilasi ulang; artifact-nya
-  (retensi 3 hari pada workflow image, 7 hari pada *Compile kernel*) dipakai job yang diulang. Cocok bila kegagalannya
-  sementara (jaringan, runner).
+  (retensi 3 hari pada workflow image, 7 hari pada *Compile kernel*) dipakai job yang diulang; artifact
+  `config-profile` (1 hari) juga. Cocok bila kegagalannya sementara (jaringan, runner).
 - Re-run memakai **commit yang sama**. Setelah Anda memperbaiki file di repo (mis. `modules.txt`), jalankan workflow
   baru lewat **Run workflow**: ccache run sebelumnya tetap dipulihkan lewat `restore-keys`, jadi compile ulang tetap cepat.
 
@@ -3223,6 +3521,8 @@ bersama commit, bisa diulang persis). Input workflow untuk hal yang **berubah ti
 | `openwrt_release` | selalu | `latest-stable` (seri >= 25.12), `v25.12.6`, `openwrt-25.12`, atau `custom` |
 | `openwrt_custom_ref` | `openwrt_release=custom` | Tag/branch OpenWrt >= 25.12 (`apk`), mis. `v25.12.5`. Terisi tetapi release bukan `custom` = diabaikan (warning) |
 | `openwrt_board` | selalu | `all`, `amlogic`/`rockchip`/`allwinner`, `first50`, `range0_30`, atau nama dipisah koma. Daftar: `docs/boards.txt` |
+| `signature` | selalu | Satu nama untuk kernel **dan** image, **tanpa** awalan `-`: `nama` -> `uname -r` `6.12.x-nama` + banner image `nama`. Huruf/angka/`.`/`_`/`-`, maks 40, bawaan `custom`. Pada `kernel_mode` selain `compile` hanya banner image yang memakainya |
+| `config_profile` | selalu | (Opsional) repo profil eksternal `https://github.com/USER/REPO[@branch_or_tag][:subdir]`. Lihat `CONFIG-PROFILE.md` |
 | `extra_packages` | selalu | Tambah/hapus paket: `nama`, `-nama`, `nama:m`. Melengkapi `packages.txt` |
 | `extra_sources` | selalu | `feed NAMA URL [branch]` / `pkg NAMA URL [branch]`, dipisah `;`. Melengkapi `sources.txt` |
 | `extra_config` | selalu | Baris `.config` OpenWrt mentah, dipisah `;` (lanjut) |
@@ -3232,24 +3532,22 @@ bersama commit, bisa diulang persis). Input workflow untuk hal yang **berubah ti
 | `kernel_mode` | selalu | `compile` bangun kernel sekarang; `release` pakai Release `kernel_<usage>` repo ini; `ophub` kernel resmi |
 | `openwrt_kernel` | selalu | Seri kernel (mis. `6.12.y_6.18.y`). Board yang tak mendukung seri itu dilewati |
 | `kernel_usage` | selalu | Keluarga tag (`stable`/`flippy`/`beta`) untuk Release kernel |
-| `kernel_sign` | `compile` | Signature kernel, mis. `-nama` -> `6.12.x-nama` |
 | `kernel_modules_extra` | `compile` | Modul eksternal (lihat `EXTERNAL-MODULES.md`) |
 | `kernel_modules_remove` | `compile` | Modul bawaan yang dihapus |
 | `kernel_config_extra` | `compile` | Ubah `.config` kernel |
 | `module_failure` | `compile` | `stop` (job gagal; ccache tetap disimpan) / `skip` (modul bermasalah dilewati, kernel tetap jadi) |
 | `kernel_publish` | `compile` | Unggah kernel ke Release `kernel_<usage>` |
-| `builder_name` | selalu | Nama pembuat di banner image |
-| `openwrt_size` | selalu | Ukuran rootfs MiB (kosong = default OPHUB) |
+| `openwrt_size` | selalu | Ukuran partisi MiB: rootfs (>= 1024, mis. `2048`) atau `boot/rootfs` (mis. `512/2048`, boot >= 256). Kosong = default OPHUB |
 | `kernel_source`, `kernel_toolchain` | `compile` | Lanjutan; biarkan default |
 
 ### Aturan bentrok (dicek otomatis di awal, gagal dalam detik)
 
-- `kernel_mode` bukan `compile` **dan** salah satu dari `kernel_sign` (selain `-custom`), `kernel_modules_extra`,
-  `kernel_modules_remove`, `kernel_config_extra`, `module_failure=skip`, `kernel_source`/`kernel_toolchain` (bukan
-  default) terisi -> **error** (opsi itu tidak akan berlaku).
+- `kernel_mode` bukan `compile` **dan** salah satu dari `kernel_modules_extra`, `kernel_modules_remove`,
+  `kernel_config_extra`, `module_failure=skip`, `kernel_source`/`kernel_toolchain` (bukan default) terisi -> **error**
+  (opsi itu tidak akan berlaku). `signature` tidak termasuk: ia tetap dipakai untuk banner image.
 - `kernel_mode=release` tetapi Release `kernel_<usage>` belum ada / tidak berisi seri yang diminta -> **error**.
 - `openwrt_release=custom` tanpa `openwrt_custom_ref` -> **error**; sebaliknya -> warning. Tag/branch di bawah `25.12` -> **error**.
-- `openwrt_ip`, `openwrt_size`, `builder_name`, `kernel_sign`, `openwrt_kernel` salah format -> **error**.
+- `openwrt_ip`, `openwrt_size`, `signature`, `config_profile`, `openwrt_kernel` salah format -> **error**.
 - `openwrt_board` berisi board vendor (rk3588, rk35xx, ...) saat `compile`/`release` -> board itu dilewati
   (info di ringkasan); bila tidak ada board tersisa -> **error** (gunakan `kernel_mode=ophub`).
 - Ringkasan "input yang dipakai / diabaikan" muncul di halaman run (*Job summary*).
@@ -3262,7 +3560,9 @@ bersama commit, bisa diulang persis). Input workflow untuk hal yang **berubah ti
 | `kernel_version` | Seri kernel (`all` = satu job per seri) |
 | `kernel_usage` | Tag Release tujuan `kernel_<usage>` |
 | `upload_release` | Unggah ke Release repo ini (selain artifact) |
-| `kernel_sign`, `kernel_modules_extra`, `kernel_modules_remove`, `kernel_config_extra`, `module_failure` | Kustomisasi, sama seperti di atas |
+| `signature` | Signature kernel **tanpa** awalan `-` (sama seperti di workflow image) |
+| `config_profile` | Profil eksternal; hanya folder `kernel/` yang berpengaruh. Lihat `CONFIG-PROFILE.md` |
+| `kernel_modules_extra`, `kernel_modules_remove`, `kernel_config_extra`, `module_failure` | Kustomisasi, sama seperti di atas |
 | `kernel_source`, `kernel_toolchain`, `kernel_package`, `config_flavor`, `docker_image`, `kernel_auto`, `delete_source`, `ccache_clear` | `[LANJUT]`, diwarisi dari workflow OPHUB |
 
 `kernel_package=dtbs` tidak membangun modul: modul eksternal/penghapusan diabaikan (warning).
@@ -3273,12 +3573,26 @@ bersama commit, bisa diulang persis). Input workflow untuk hal yang **berubah ti
 |---|---|
 | Uji tanpa membuang menit | `check_only=true` (semua input lain seperti rencana build sebenarnya) |
 | Satu board, kernel resmi | `openwrt_board=s905x3`, `kernel_mode=ophub` |
-| Satu board, kernel kustom | `openwrt_board=s905x3`, `kernel_mode=compile`, `openwrt_kernel=6.12.y`, `kernel_sign=-nama` |
+| Satu board, kernel kustom | `openwrt_board=s905x3`, `kernel_mode=compile`, `openwrt_kernel=6.12.y`, `signature=nama` |
+| Varian dari repo profil | `config_profile=https://github.com/me/profil@main:s905x3` (coba dulu dengan `check_only=true`) |
 | Ganti board saja (rootfs sama) | ubah `openwrt_board`; rootfs dipakai ulang otomatis |
 | Semua board untuk komunitas | `openwrt_board=all` (banyak job; di repo privat cepat menghabiskan menit gratis) |
 | Hanya kernel + modul | workflow *Compile kernel (custom)*, lalu image dengan `kernel_mode=release` |
 | Mencoba modul baru tanpa risiko | *Compile kernel (custom)*, satu seri, `module_failure=skip`; baca tabel *Modul kernel eksternal* di Job summary |
 | Mengulang run yang gagal di akhir | jalankan ulang workflow yang sama; ccache yang tersimpan mempercepat compile |
+
+## D. Judul dan deskripsi run
+
+- **Judul run** (`run-name`) memuat versi OpenWrt, board, kernel, dan signature; `[CEK]` di depan untuk `check_only`,
+  `+profil` di belakang bila `config_profile` diisi. Contoh: `OpenWrt latest-stable · s905x3 · compile 6.12.y · -nama · +profil`.
+  *Compile kernel*: `Kernel 6.18.y · -nama · kernel_stable`.
+  Judul dihitung GitHub **saat tombol Run ditekan** dan hanya bisa membaca input, jadi nilai hasil hitung seperti
+  sidik jari rootfs tidak bisa ada di judul.
+- **Deskripsi run** ada di halaman run: *Job summary* job `prepare` / `setup` (tabel ringkas + isi `extra_*`,
+  `kernel_modules_extra`, `kernel_modules_remove`, `kernel_config_extra`, `uci_defaults_inline`, commit dan isi
+  config profile; input yang kosong hanya disebut dalam satu baris) dan anotasi **Rencana run** di bagian atas halaman,
+  berisi OpenWrt, jumlah board, signature, dan sidik jari rootfs (dipakai ulang / dibangun). Sidik jari rootfs juga ada di
+  nama job `package-*` dan di catatan Release.
 ''',
     'scripts/check_inputs.py': r'''#!/usr/bin/env python3
 """Validate workflow inputs, detect conflicts and print an "effective inputs" summary (stdlib only).
@@ -3297,9 +3611,12 @@ import subprocess
 import sys
 import time
 
+from config_profile import parse_profile_url
+
 IP_RE = re.compile(r"^((25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(25[0-5]|2[0-4]\d|1?\d?\d)$")
 KERNEL_ITEM_RE = re.compile(r"^\d+\.\d+\.y$")
-SLUG_RE = re.compile(r"^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$")
+SIGNATURE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,39}$")  # uname -r is limited to 64 characters
+SIZE_RE = re.compile(r"^(?:(\d{3,5})/)?(\d{3,5})$")  # OPHUB remake -s: rootfs  or  boot/rootfs
 
 errors, warnings, used, ignored = [], [], [], []
 
@@ -3320,15 +3637,24 @@ def blank(value):
     return not value or not value.strip()
 
 
-def normalise_sign(raw):
-    sign = (raw or "").replace(" ", "-")
-    if not sign:
-        sign = "-custom"
-    if not sign.startswith("-"):
-        sign = "-" + sign
-    if not re.match(r"^-[A-Za-z0-9._-]+$", sign):
-        err("kernel_sign hanya boleh berisi huruf, angka, '.', '_' dan '-'.")
-    return sign
+def normalise_signature(raw):
+    """One name for both signatures: kernel gets '-<name>', the image banner gets '<name>'."""
+    name = (raw or "").strip().replace(" ", "-").lstrip("-") or "custom"
+    if not SIGNATURE_RE.match(name):
+        err("signature hanya boleh berisi huruf, angka, '.', '_', '-', diawali huruf/angka, maksimal 40 karakter.")
+    return name
+
+
+def check_profile():
+    url = inp("config_profile")
+    if not url:
+        return
+    try:
+        parse_profile_url(url)
+    except ValueError as exc:
+        err(f"config_profile: {exc}")
+        return
+    used.append(f"config_profile `{url}`")
 
 
 def gh_release_assets(repo, tag):
@@ -3387,8 +3713,8 @@ def check_image():
     check_only = inp("check_only", "false") == "true"
     kernels = inp("openwrt_kernel", "6.12.y_6.18.y")
     usage = inp("kernel_usage", "stable")
-    sign = normalise_sign(inp("kernel_sign"))
-    builder = inp("builder_name", "yourname").replace(" ", "-") or "yourname"
+    builder = normalise_signature(inp("signature"))
+    sign = "-" + builder
     repo = os.environ.get("GITHUB_REPOSITORY", "")
     series_branch = os.environ.get("SERIES_BRANCH", "openwrt")
     def_source = os.environ.get("DEFAULT_KERNEL_SOURCE", "")
@@ -3399,8 +3725,6 @@ def check_image():
 
     # --- compile-only inputs vs kernel_mode
     compile_only = []
-    if inp("kernel_sign") and sign != "-custom":
-        compile_only.append("kernel_sign")
     for name in ("kernel_config_extra", "kernel_modules_extra", "kernel_modules_remove"):
         if not blank(inp(name)):
             compile_only.append(name)
@@ -3415,6 +3739,7 @@ def check_image():
             err(f"kernel_mode={mode} memakai kernel yang sudah jadi, sehingga input berikut TIDAK berlaku: "
                 f"{', '.join(compile_only)}. Pilih kernel_mode=compile, atau kosongkan/kembalikan ke default.")
         ignored.append(f"opsi [KUSTOM-KERNEL] (kernel_mode={mode})")
+        used.append(f"signature `{builder}` hanya untuk banner image (kernel_mode={mode} memakai kernel jadi)")
         if inp("kernel_publish", "true") == "true" and mode == "release":
             ignored.append("kernel_publish (tidak ada kernel yang dibangun)")
     else:
@@ -3434,10 +3759,12 @@ def check_image():
     if not IP_RE.match(ip):
         err(f"openwrt_ip '{ip}' bukan alamat IPv4 yang valid.")
     size = inp("openwrt_size")
-    if size and not re.match(r"^\d{3,5}$", size):
-        err(f"openwrt_size '{size}' harus berupa angka MiB (mis. 1024).")
-    if not re.match(r"^[A-Za-z0-9._-]+$", builder):
-        err("builder_name hanya boleh berisi huruf, angka, '.', '_' dan '-'.")
+    if size:
+        match = SIZE_RE.match(size)
+        if not match or int(match.group(2)) < 1024 or (match.group(1) and int(match.group(1)) < 256):
+            err(f"openwrt_size '{size}' tidak valid: isi rootfs MiB (>= 1024, mis. 2048) "
+                f"atau boot/rootfs (boot >= 256, mis. 512/2048).")
+    check_profile()
     if blank(inp("openwrt_board", "all")):
         err("openwrt_board tidak boleh kosong (isi 'all' atau nama board).")
     items = [k for k in re.split(r"[_,\s]+", kernels) if k]
@@ -3481,7 +3808,8 @@ def check_image():
 # --------------------------------------------------------------------------- kernel workflow
 def check_kernel():
     version = inp("kernel_version", "6.18.y")
-    sign = normalise_sign(inp("kernel_sign"))
+    sign = "-" + normalise_signature(inp("signature"))
+    check_profile()
     package = inp("kernel_package", "all")
     all_versions = [v for v in os.environ.get("ALL_KERNEL_VERSIONS", "").split() if v]
     if version != "all" and not KERNEL_ITEM_RE.match(version):
@@ -4708,7 +5036,8 @@ if [[ ${failures} -gt 0 ]]; then
 else
     ok "External module build finished: semua modul berhasil."
 fi
-''', 'scripts/kernel_post.sh': r'''#!/bin/bash
+''',
+    'scripts/kernel_post.sh': r'''#!/bin/bash
 #==============================================================================
 # kernel_post.sh - host side post-processing after the OPHUB kernel compile.
 #   1. build external modules inside the (still running) OPHUB container
@@ -4825,7 +5154,7 @@ else
             [[ -n "${ver}" ]] || continue
             python3 "${SCRIPT_DIR}/kernel_config.py" verify --config "${tree}.config" --series "${ver}" \
                 --file "${WORKSPACE}/config/kernel/config.fragment" \
-                --spec "${KERNEL_CONFIG_EXTRA:-}" || true
+                --spec="${KERNEL_CONFIG_EXTRA:-}" || true
         done
     fi
 
@@ -4878,9 +5207,9 @@ rm -rf "${EXT}/stage" "${EXT}/work" "${EXT}/modules.list" "${EXT}/remove.list" "
 
 #---- external modules + removal list (order: config file, then workflow input) --------
 python3 "${SCRIPT_DIR}/kernel_ext.py" modules --file "${CFG}/modules.txt" \
-    --spec "${KERNEL_MODULES_EXTRA:-}" --out "${EXT}/modules.list"
+    --spec="${KERNEL_MODULES_EXTRA:-}" --out "${EXT}/modules.list"
 python3 "${SCRIPT_DIR}/kernel_ext.py" remove --file "${CFG}/modules-remove.txt" \
-    --spec "${KERNEL_MODULES_REMOVE:-}" --out "${EXT}/remove.list"
+    --spec="${KERNEL_MODULES_REMOVE:-}" --out "${EXT}/remove.list"
 
 while IFS='|' read -r name kind src _rest; do
     [[ "${kind:-}" == "local" ]] || continue
@@ -4929,7 +5258,7 @@ if [[ "${has_frag}" == "true" ]]; then
         { echo "::error::Config flavor '${CONFIG_FLAVOR}' not found in ${KCFG_REPO}/${KCFG_PATH}"; exit 1; }
     python3 "${SCRIPT_DIR}/kernel_config.py" apply \
         --src "${TMP}/kcfg/${KCFG_PATH}/${CONFIG_FLAVOR}" --dst "${WORKSPACE}/.kernel-config" \
-        --file "${frag_file}" --spec "${KERNEL_CONFIG_EXTRA:-}"
+        --file "${frag_file}" --spec="${KERNEL_CONFIG_EXTRA:-}"
     kernel_config_dir=".kernel-config"
 else
     [[ "${CONFIG_FLAVOR}" != "${KCFG_DEFAULT_FLAVOR:-stable}" ]] && config_flavor_arg="${CONFIG_FLAVOR}"
@@ -5235,10 +5564,10 @@ if __name__ == "__main__":
 #
 # Stages (run in this order by the workflow):
 #   clone      shallow clone the selected OpenWrt tag/branch
-#   feeds-pre  extra feeds / package repos (config/openwrt/sources.txt + input) + diy-part1.sh
+#   feeds-pre  extra feeds / package repos (config/openwrt/sources.txt + input) + diy-part1(.extra).sh
 #   feeds      scripts/feeds update + install
 #   overlay    files/ overlay: config/openwrt/files, inline uci-defaults, OPHUB repo link
-#   config     OPHUB compatibility tweaks, compose .config, diy-part2.sh
+#   config     OPHUB compatibility tweaks, compose .config, diy-part2(.extra).sh
 #   defconfig  make defconfig + verification of the resolved config + advisory audit of third-party kmod-*
 #   download   make download
 #   compile    make (parallel; on failure `make -j1 V=s` to expose the real error), logs kept in $OWRT_DIR/.build-logs
@@ -5246,7 +5575,7 @@ if __name__ == "__main__":
 #   collect    copy <fp>-rootfs.tar.gz / <fp>-config / <fp>-packages.manifest into $OUT_DIR
 #
 # Environment (set by the workflow):
-#   OWRT_DIR OWRT_REPO_URL OWRT_REF OWRT_VERSION OWRT_SERIES_BRANCH OWRT_FEEDS_URL
+#   OWRT_DIR OWRT_REPO_URL OWRT_REF OWRT_SHA OWRT_VERSION OWRT_SERIES_BRANCH OWRT_FEEDS_URL
 #   OWRT_IP USE_CCACHE EXTRA_PACKAGES EXTRA_SOURCES EXTRA_CONFIG UCI_INLINE STRICT_PACKAGES
 #   REPO_SLUG KERNEL_MODE KERNEL_REPO_SLUG ROOTFS_FP OUT_DIR
 #==============================================================================
@@ -5282,11 +5611,29 @@ export OWRT_DIR OWRT_VERSION OWRT_REF
 log() { echo -e "[ \033[94mINFO\033[0m ] $*"; }
 fail() { echo "::error::$*"; exit 1; }
 
+# diy-partN.sh (built-in) then diy-partN.extra.sh (from a config_profile). Each runs in its own bash
+# process, so `set -e` or `exit 0` in one cannot cut the other short.
+run_diy() { # <1|2>
+    local script
+    for script in "${CFG}/diy-part$1.sh" "${CFG}/diy-part$1.extra.sh"; do
+        [[ -f "${script}" ]] || continue
+        log "Running ${script##*/}"
+        bash "${script}"
+    done
+}
+
 stage_clone() {
     log "Cloning ${OWRT_REPO_URL} @ ${OWRT_REF}"
     rm -rf "${OWRT_DIR}"
     mkdir -p "$(dirname "${OWRT_DIR}")"
     git clone --depth=1 --branch "${OWRT_REF}" "${OWRT_REPO_URL}" "${OWRT_DIR}"
+    # A branch may move between the prepare job and this one. Build exactly the commit that is part
+    # of the rootfs fingerprint.
+    if [[ -n "${OWRT_SHA:-}" && "$(git -C "${OWRT_DIR}" rev-parse HEAD)" != "${OWRT_SHA}" ]]; then
+        log "${OWRT_REF} moved since the prepare job; checking out ${OWRT_SHA}"
+        git -C "${OWRT_DIR}" fetch --depth=1 origin "${OWRT_SHA}"
+        git -C "${OWRT_DIR}" checkout --quiet --detach "${OWRT_SHA}"
+    fi
     local sha
     sha="$(git -C "${OWRT_DIR}" rev-parse HEAD)"
     log "OpenWrt commit: ${sha}"
@@ -5300,11 +5647,8 @@ stage_clone() {
 stage_feeds_pre() {
     cd "${OWRT_DIR}"
     python3 "${SCRIPT_DIR}/openwrt_config.py" sources --owrt . \
-        --file "${CFG}/sources.txt" --spec "${EXTRA_SOURCES}"
-    if [[ -f "${CFG}/diy-part1.sh" ]]; then
-        log "Running diy-part1.sh"
-        bash "${CFG}/diy-part1.sh"
-    fi
+        --file "${CFG}/sources.txt" --spec="${EXTRA_SOURCES}"
+    run_diy 1
 }
 
 stage_feeds() {
@@ -5394,14 +5738,11 @@ stage_config() {
     [[ "${OWRT_VERSION}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] && version_arg=(--version "${OWRT_VERSION}" --feeds-url "${OWRT_FEEDS_URL}")
     python3 "${SCRIPT_DIR}/openwrt_config.py" compose \
         --seed "${CFG}/seed.config" --packages "${CFG}/packages.txt" \
-        --extra-packages "${EXTRA_PACKAGES}" --extra-config "${EXTRA_CONFIG}" \
+        --extra-packages="${EXTRA_PACKAGES}" --extra-config="${EXTRA_CONFIG}" \
         "${version_arg[@]}" --ccache "${USE_CCACHE}" --ccache-dir '$(TOPDIR)/.ccache' \
         --out .config --requested-out "${RUNNER_TEMP:-/tmp}/requested-packages.txt"
 
-    if [[ -f "${CFG}/diy-part2.sh" ]]; then
-        log "Running diy-part2.sh"
-        bash "${CFG}/diy-part2.sh"
-    fi
+    run_diy 2
 }
 
 stage_defconfig() {
@@ -5415,7 +5756,7 @@ stage_defconfig() {
     # here (also in check_only mode) instead of a compile failure after hours.
     python3 "${SCRIPT_DIR}/openwrt_config.py" audit-kmod --owrt . --config .config \
         --requested "${RUNNER_TEMP:-/tmp}/requested-packages.txt" \
-        --file "${CFG}/sources.txt" --spec "${EXTRA_SOURCES}" || true
+        --file "${CFG}/sources.txt" --spec="${EXTRA_SOURCES}" || true
 }
 
 stage_download() {
@@ -5438,6 +5779,7 @@ stage_compile() {
         # A parallel build hides the failing command. Re-run single threaded + verbose: everything that
         # already compiled is skipped, so this normally takes minutes and shows the real compiler error.
         echo "::warning::make -j${jobs} gagal (rc=${rc}); mengulang dengan make -j1 V=s untuk melihat error sebenarnya"
+        rc=0 # the retry decides: without this a successful retry was still reported as a failure
         make -j1 V=s 2>&1 | tee "${logdir}/make-retry.log" || rc=${PIPESTATUS[0]}
         [[ ${rc} -eq 0 ]] || { echo "ccache statistics:"; ccache -s 2>/dev/null || true; return "${rc}"; }
     fi
@@ -5722,6 +6064,12 @@ def cmd_sources(args):
     owrt = args.owrt
     text = (read_file(args.file) + "\n" + (args.spec or ""))
     entries = [e.strip() for e in re.split(r"[\n;]+", strip_comments(text)) if e.strip()]
+    # A later line with the same kind + name replaces the earlier one (config_profile and the
+    # extra_sources input are appended after config/openwrt/sources.txt).
+    latest = {}
+    for entry in entries:
+        latest[tuple(entry.split()[:2])] = entry
+    entries = list(latest.values())
     feeds_file = os.path.join(owrt, "feeds.conf.default")
     feeds_text = read_file(feeds_file)
     n_feed = n_pkg = 0
@@ -6111,7 +6459,8 @@ fingerprint, the 3-5 hour OpenWrt build is skipped and the stored rootfs is used
 
 What is in the fingerprint (change any of it => rebuild):
   * OpenWrt ref + the exact commit it points to
-  * config/openwrt/{seed.config,packages.txt,sources.txt,diy-part1.sh,diy-part2.sh} and files/**
+  * config/openwrt/{seed.config,packages.txt,sources.txt,diy-part1.sh,diy-part2.sh} and files/**,
+    after the config_profile was applied (including diy-part1.extra.sh / diy-part2.extra.sh)
   * workflow inputs: extra_packages, extra_sources, extra_config, uci_defaults_inline, openwrt_ip
   * what is baked into the image: repository slug, whether kernel_mode=ophub, OPHUB constants
   * HEAD commit of luci-app-amlogic and of every third-party feed/package source
@@ -6152,11 +6501,15 @@ def tree_hash(root):
     items = []
     for dirpath, dirs, files in os.walk(root):
         dirs.sort()
-        for f in sorted(files):
+        links = [d for d in dirs if os.path.islink(os.path.join(dirpath, d))]
+        for f in sorted(files + links):
             if f.endswith(".sample") or f.startswith("README") or f == ".gitkeep":
                 continue
             full = os.path.join(dirpath, f)
             rel = os.path.relpath(full, root).replace(os.sep, "/")
+            if os.path.islink(full):  # hash the target: it may only exist on the device
+                items.append(f"{rel}:link:{sha(os.readlink(full))}")
+                continue
             mode = os.stat(full).st_mode & 0o111
             items.append(f"{rel}:{mode}:{sha(read(full))}")
     return sha("\n".join(items))
@@ -6218,6 +6571,10 @@ def cmd_fingerprint(args):
         "logic": sha(read(os.path.join(ws, "scripts", "openwrt-build.sh")) +
                      read(os.path.join(ws, "scripts", "openwrt_config.py"))),
     }
+    for n in (1, 2):  # only present with a config_profile
+        extra = os.path.join(cfg, f"diy-part{n}.extra.sh")
+        if os.path.isfile(extra):
+            parts[f"diy{n}_extra"] = sha(read(extra))
     luci_url, luci_branch = up.get("LUCI_AMLOGIC_URL", ""), up.get("LUCI_AMLOGIC_BRANCH", "main")
     parts["luci_app_amlogic"] = ls_remote_sha(luci_url, luci_branch, args.offline) if luci_url else "none"
     srcs = parse_sources(read(os.path.join(cfg, "sources.txt")).decode("utf-8", "replace"),
@@ -7222,6 +7579,8 @@ class CompileStageTest(unittest.TestCase):
         write(fake, "#!/bin/bash\n"
                     "echo \"[fake make] $*\" >&2\n"
                     "[[ \"${FAKE_MAKE:-ok}\" == ok ]] && { echo build ok; exit 0; }\n"
+                    # flaky: the parallel build fails, the verbose -j1 retry succeeds (a typical race)
+                    "[[ \"${FAKE_MAKE}\" == flaky ]] && case \"$*\" in *V=s*) echo retry ok; exit 0;; esac\n"
                     f"case \"$*\" in *V=s*) cat {self.tmp}/retry.txt;; *) cat {self.tmp}/parallel.txt;; esac\n"
                     "exit 2\n")
         os.chmod(fake, os.stat(fake).st_mode | stat.S_IEXEC)
@@ -7248,6 +7607,13 @@ class CompileStageTest(unittest.TestCase):
         self.assertTrue(os.path.isfile(os.path.join(logs, "make.log")))
         self.assertTrue(os.path.isfile(os.path.join(logs, "make-retry.log")))
 
+    def test_retry_that_succeeds_is_a_success(self):
+        # regression: rc of the failed parallel build used to survive, so a good retry was still reported as failure
+        proc = self.stage("compile", FAKE_MAKE="flaky")
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn("V=s", proc.stdout + proc.stderr)
+        self.assertTrue(os.path.isfile(os.path.join(self.owrt, ".build-logs", "make-retry.log")))
+
     def test_diagnose_after_failure_names_the_package(self):
         self.stage("compile", FAKE_MAKE="fail")
         proc = self.stage("diagnose")
@@ -7257,6 +7623,1559 @@ class CompileStageTest(unittest.TestCase):
 
     def test_diagnose_without_logs_is_harmless(self):
         self.assertEqual(self.stage("diagnose").returncode, 0)
+
+
+class DiyScriptsTest(unittest.TestCase):
+    """feeds-pre runs diy-part1.sh and then diy-part1.extra.sh (from a config_profile) as separate processes."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="diy-")
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        self.owrt = os.path.join(self.tmp, "owrt")
+        self.cfg = os.path.join(self.tmp, "config", "openwrt")
+        os.makedirs(self.owrt)
+        write(os.path.join(self.owrt, "feeds.conf.default"), "src-git packages https://example.com/p.git\n")
+        write(os.path.join(self.cfg, "sources.txt"), "")
+
+    def feeds_pre(self):
+        env = dict(os.environ, OWRT_DIR=self.owrt, WORKSPACE=self.tmp, EXTRA_SOURCES="", OWRT_REF="v25.12.6")
+        return subprocess.run(["bash", os.path.join(SCRIPTS, "openwrt-build.sh"), "feeds-pre"], capture_output=True,
+                              text=True, env=env)
+
+    def test_extra_script_runs_after_a_builtin_script_that_exits_early(self):
+        # `set -e; exit 0` in the built-in script must not cut the profile's script short (why they are not merged)
+        write(os.path.join(self.cfg, "diy-part1.sh"), "set -e\necho builtin >> order.txt\nexit 0\n")
+        write(os.path.join(self.cfg, "diy-part1.extra.sh"), "echo extra >> order.txt\n")
+        proc = self.feeds_pre()
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertEqual(read(os.path.join(self.owrt, "order.txt")).split(), ["builtin", "extra"])
+
+    def test_extra_script_alone_and_failure_propagates(self):
+        write(os.path.join(self.cfg, "diy-part1.extra.sh"), "echo extra >> order.txt\nexit 3\n")
+        proc = self.feeds_pre()
+        self.assertNotEqual(proc.returncode, 0)  # a failing profile script fails the stage
+        self.assertEqual(read(os.path.join(self.owrt, "order.txt")).split(), ["extra"])
+
+    def test_no_diy_scripts_is_fine(self):
+        self.assertEqual(self.feeds_pre().returncode, 0)
+
+
+def read(path):
+    with open(path, encoding="utf-8") as fh:
+        return fh.read()
+
+
+if __name__ == "__main__":
+    unittest.main()
+''',
+    '.github/actions/apply-profile/action.yml': r'''name: Apply config profile
+description: >-
+  Download the config-profile artifact (the snapshot the first job took once from the external
+  profile repository) and apply it to the checked out workspace. The profile repository is not
+  contacted again, so pushes to it during a build have no effect.
+
+inputs:
+  kernel_mode:
+    description: "compile / release / ophub (only used to warn about an ignored kernel/ folder)"
+    default: "compile"
+
+runs:
+  using: composite
+  steps:
+    - name: Download config profile snapshot
+      uses: @@ACTION_DOWNLOAD_ARTIFACT@@
+      with:
+        name: config-profile
+        path: ${{ runner.temp }}/config-profile
+
+    - name: Apply config profile
+      shell: bash
+      env:
+        KERNEL_MODE: ${{ inputs.kernel_mode }}
+      run: |
+        python3 scripts/config_profile.py apply --archive "${RUNNER_TEMP}/config-profile/config-profile.tar.gz" \
+          --workspace "${GITHUB_WORKSPACE}" --kernel-mode "${KERNEL_MODE}"
+
+    - name: Snapshot missing
+      if: ${{ failure() }}
+      shell: bash
+      run: |
+        echo "::error::Snapshot config-profile tidak bisa diambil/diterapkan. Artifact hanya disimpan 1 hari; bila sudah kedaluwarsa gunakan 'Re-run all jobs'."
+''',
+    '.github/workflows/delete-older-releases-workflows.yml': r'''#==============================================================================
+# Delete older Releases/Tags and workflow runs  (ophub/delete-releases-workflows)
+#
+# Membersihkan Release + Tag lama dan riwayat workflow runs lama: Build OpenWrt,
+# Compile kernel (custom), CI, dan lainnya (semua run yang sudah selesai).
+#
+#   * Release dengan tag yang memuat salah satu kata di releases_keep_keyword TIDAK dihapus:
+#       rootfs_cache  cache rootfs OpenWrt (dipakai ulang agar build 3-5 jam dilewati)
+#       kernel_       kernel kustom (sumber update kernel online & kernel_mode=release)
+#   * Yang dihitung "terbaru" hanya Release di luar keyword itu: Release image bulanan
+#     OpenWrt_openwrt_<seri>_<YYYY.MM> dan Release manual lain buatan Anda.
+#     Beri tag yang mengandung salah satu keyword untuk melindungi Release manual.
+#   * Berjalan otomatis tiap Minggu 03:00 UTC (nilai bawaan di bawah) dan bisa dijalankan manual.
+#     Hapus blok `schedule:` bila hanya ingin menjalankannya manual.
+#
+# Dibuat oleh tools/sync_ophub.py.
+#==============================================================================
+name: Delete older Releases and workflow runs
+
+run-name: "Bersih-bersih · ${{ github.event_name == 'schedule' && 'terjadwal' || 'manual' }} · simpan ${{ inputs.releases_keep_latest || '5' }} Release, run < ${{ inputs.workflows_keep_day || '7' }} hari"
+
+on:
+  workflow_dispatch:
+    inputs:
+      delete_releases:
+        description: "Hapus Release/Tag lama"
+        required: false
+        default: true
+        type: boolean
+      releases_keep_latest:
+        description: "Jumlah Release terbaru yang disimpan (di luar yang dilindungi keyword)"
+        required: false
+        default: "5"
+        type: string
+      releases_keep_keyword:
+        description: "Release yang tag-nya memuat keyword ini dilindungi (pisah '/'); jangan dikosongkan agar cache tetap aman"
+        required: false
+        default: "rootfs_cache/kernel_"
+        type: string
+      delete_tags:
+        description: "Hapus juga Tag dari Release yang dihapus"
+        required: false
+        default: true
+        type: boolean
+      delete_workflows:
+        description: "Hapus riwayat workflow runs lama"
+        required: false
+        default: true
+        type: boolean
+      workflows_keep_day:
+        description: "Run yang lebih baru dari N hari disimpan (run yang sedang berjalan tidak pernah dihapus)"
+        required: false
+        default: "7"
+        type: string
+      workflows_keep_keyword:
+        description: "Run yang namanya memuat keyword ini dilindungi (pisah '/'; kosong = tidak ada)"
+        required: false
+        default: ""
+        type: string
+  schedule:
+    - cron: "0 3 * * 0"
+
+permissions:
+  contents: write # delete Releases and Tags
+  actions: write # delete workflow runs
+
+jobs:
+  cleanup:
+    runs-on: @@RUNS_ON_OPENWRT@@
+    if: ${{ github.event_name == 'schedule' || github.event.repository.owner.id == github.event.sender.id }}
+    steps:
+      # On a schedule there are no inputs: the defaults below apply (the keywords protect the caches).
+      - name: Delete older Releases, Tags and workflow runs
+        uses: ophub/delete-releases-workflows@main
+        with:
+          gh_token: ${{ secrets.GITHUB_TOKEN }}
+          delete_releases: ${{ github.event_name == 'schedule' || inputs.delete_releases }}
+          releases_keep_latest: ${{ inputs.releases_keep_latest || '5' }}
+          releases_keep_keyword: ${{ github.event_name == 'schedule' && 'rootfs_cache/kernel_' || inputs.releases_keep_keyword }}
+          delete_tags: ${{ github.event_name == 'schedule' || inputs.delete_tags }}
+          delete_workflows: ${{ github.event_name == 'schedule' || inputs.delete_workflows }}
+          workflows_keep_day: ${{ inputs.workflows_keep_day || '7' }}
+          workflows_keep_keyword: ${{ inputs.workflows_keep_keyword }}
+''',
+    'docs/CONFIG-PROFILE.md': r'''# Config profile: kustomisasi dari repo Git eksternal
+
+Satu input, `config_profile`, memuat kustomisasi dari **repo Git lain** tanpa mengubah file default di repo ini.
+Cocok untuk memegang beberapa varian (mis. satu profil per board atau per teman) dengan repo builder yang sama.
+Input `extra_*` dan `kernel_*_extra` tetap inline (untuk tambah/hapus singkat) dan **dijalankan sesudah profil**.
+
+## Format
+
+```text
+https://github.com/USER/REPO[@branch_or_tag][:subdir]
+```
+
+| Contoh | Artinya |
+|---|---|
+| `https://github.com/me/profil` | branch bawaan repo, isi di root |
+| `https://github.com/me/profil@v2` | tag `v2` |
+| `https://github.com/me/profil@dev:s905x3` | branch `dev`, folder `s905x3/` (satu repo, banyak profil) |
+
+Aturan: hanya `https://github.com/...`; repo harus **publik**; branch/tag dan subdir tanpa spasi. Format dicek di awal
+run (`scripts/check_inputs.py`), jadi salah ketik gagal dalam hitungan detik. Jangan menyalin URL `.../tree/main/...`
+dari browser; tulis `@main` dan `:folder`.
+
+## Isi repo profil
+
+Meniru folder `config/` repo ini. Semua entri **opsional**; yang tidak dikenali diabaikan dengan peringatan.
+
+```text
+profile.env                   MODE=append (bawaan) atau MODE=replace
+openwrt/
+├─ seed.config  packages.txt  sources.txt
+├─ diy-part1.sh  diy-part2.sh
+└─ files/                     overlay rootfs (etc/uci-defaults/*, dll.)
+image-files/                  overlay ke image saat packaging
+kernel/                       (hanya berlaku bila kernel dikompilasi)
+├─ config.fragment  modules.txt  modules-remove.txt
+├─ patches/                   patch source kernel
+└─ external/                  source modul lokal
+```
+
+Di `modules.txt` profil, sumber lokal ditulis relatif ke root repo builder, mis.
+`local:config/kernel/external/driverku` (folder `external/` profil digabung ke `config/kernel/external/`).
+
+## Mode
+
+| | `MODE=append` (bawaan) | `MODE=replace` |
+|---|---|---|
+| `seed.config`, `packages.txt`, `sources.txt`, `config.fragment`, `modules.txt`, `modules-remove.txt` | isi profil **ditambahkan** di bawah file bawaan (dipisah baris baru). Untuk kunci yang sama, baris yang lebih bawah menang | file bawaan **diganti** |
+| `diy-part1.sh`, `diy-part2.sh` | **tidak digabung.** Disimpan sebagai `diy-part1.extra.sh` / `diy-part2.extra.sh` dan dijalankan **setelah** skrip bawaan | skrip bawaan **diganti** |
+| `files/`, `image-files/`, `kernel/patches/`, `kernel/external/` | **digabung**; berkas bernama sama ditimpa profil | seluruh folder bawaan **diganti** |
+
+File atau folder yang tidak ada di profil tidak disentuh pada kedua mode. Skrip di `etc/uci-defaults/*` (pada
+`openwrt/files/` dan `image-files/`) otomatis dibuat executable.
+
+Skrip bawaan dan skrip profil dijalankan sebagai proses `bash` terpisah, jadi `set -e` atau `exit 0` di salah satunya
+tidak memotong yang lain. Skrip profil yang gagal menggagalkan tahap itu.
+
+### Urutan prioritas (yang terakhir menang)
+
+1. `config/` di repo ini (dasar)
+2. profil (`append` atau `replace`)
+3. input inline (`extra_packages`, `extra_sources`, `extra_config`, `kernel_modules_extra`, `kernel_modules_remove`,
+   `kernel_config_extra`, `uci_defaults_inline`)
+
+## Cara kerja dan keamanan terhadap perubahan di tengah build
+
+Build bisa berjalan berjam-jam. Agar commit atau force-push ke repo profil **selama build** tidak membuat job saling
+tidak konsisten:
+
+1. Job awal (`prepare` di *Build OpenWrt*, `setup` di *Compile kernel*) meng-**clone repo profil satu kali**,
+   mengemas isi yang dikenali menjadi `config-profile.tar.gz`, dan mengunggahnya sebagai artifact `config-profile`
+   (retensi 1 hari).
+2. Di `prepare`, profil diterapkan **sebelum** sidik jari rootfs dihitung, sehingga cache `rootfs_cache` akurat:
+   mengubah `packages.txt` profil memicu rebuild rootfs, mengubah `kernel/` atau `image-files/` tidak.
+3. Job lain (`check-kernel`, `kernel`, `rootfs`, `package`; `check` dan `build` di *Compile kernel*) hanya mengunduh
+   artifact itu dan menerapkannya. Repo profil tidak dihubungi lagi.
+
+Pembersihan artifact:
+
+| Kejadian | Artifact `config-profile` |
+|---|---|
+| Build sukses (`package` sukses / `build` sukses) | dihapus saat itu juga (step di job `finalize` / job penutup `cleanup`) |
+| Build gagal | tetap ada paling lama 1 hari, agar **Re-run failed jobs** memakai profil yang sama |
+| `check_only` | dibiarkan kedaluwarsa sendiri dalam 1 hari |
+
+Lebih dari 1 hari setelah kegagalan, artifact sudah hilang: gunakan **Re-run all jobs** (profil di-clone ulang) atau
+jalankan workflow baru.
+
+## Keamanan
+
+- Skrip profil (`diy-part*.sh`), `kernel/patches`, dan sumber paket berjalan di runner. **Pakai hanya repo profil
+  yang Anda percaya.** Workflow hanya bisa dijalankan pemilik repo, tetapi isi profil tetap kode yang dieksekusi.
+- Job `rootfs` (tempat skrip diy dijalankan) tidak menerima `GH_TOKEN` dan checkout-nya tidak menyimpan kredensial.
+- Repo profil publik: jangan taruh password/token di dalamnya (ikut masuk image bila ada di `files/`).
+- Symlink sebagai entri utama profil (`openwrt/seed.config`, dst.) ditolak; symlink di dalam folder overlay disalin
+  sebagai symlink, tidak pernah diikuti ke berkas runner.
+- Berkas teks dari Windows dinormalkan (BOM dan CRLF dibuang), dan sintaks `diy-part*.sh` dicek (`bash -n`) saat clone.
+
+## Contoh
+
+Profil minimal untuk satu board (satu repo `me/profil`, folder `s905x3/`):
+
+```text
+s905x3/
+├─ profile.env               MODE=append
+├─ openwrt/packages.txt      luci-app-statistics
+│                            -luci-app-ttyd
+├─ openwrt/files/etc/uci-defaults/50-wifi
+└─ kernel/modules.txt        modul eksternal khusus board ini
+```
+
+Jalankan *Build OpenWrt stable system image* dengan `config_profile` =
+`https://github.com/me/profil@main:s905x3`. Coba dulu dengan `check_only=true`.
+
+Profil yang mengganti total daftar paket dan menjalankan skrip sendiri:
+
+```text
+profile.env                  MODE=replace
+openwrt/packages.txt         (daftar paket baru, menggantikan bawaan)
+openwrt/diy-part2.sh         (menggantikan diy-part2.sh bawaan)
+```
+
+## Perlu diketahui
+
+- Image dari profil berbeda pada bulan yang sama masuk ke **Release bulanan yang sama**
+  (`OpenWrt_openwrt_<seri>_<YYYY.MM>`). Nama berkas memuat board, kernel, dan tanggal, bukan profil, sehingga dua
+  profil di hari yang sama untuk board dan kernel yang sama saling menimpa; update online luci-app-amlogic juga tidak
+  membedakan profil. Gunakan `signature` untuk membedakan banner/kernel, dan jalankan profil bergantian.
+- Folder `kernel/` diabaikan (dengan peringatan) bila `kernel_mode` bukan `compile`.
+- Input `config_profile` juga ada di workflow *Compile kernel (custom)*; di sana hanya folder `kernel/` yang berpengaruh.
+
+## Pemecahan masalah
+
+| Pesan | Penyebab / tindakan |
+|---|---|
+| `format tidak valid` | gunakan `https://github.com/USER/REPO[@branch_or_tag][:subdir]` |
+| `gagal clone ...` | repo bukan publik, nama salah, atau branch/tag tidak ada |
+| `tidak ada isi profil yang dikenali` | `subdir` salah atau nama berkas salah ketik (peringatan di atasnya menyebut yang diabaikan) |
+| `... memiliki kesalahan sintaks bash` | perbaiki `diy-part*.sh` di repo profil |
+| `profile.env: MODE harus append atau replace` | isi `MODE=append` atau `MODE=replace` |
+| `Snapshot config-profile tidak bisa diambil` | artifact kedaluwarsa (> 1 hari): **Re-run all jobs** |
+''',
+    'scripts/config_profile.py': r'''#!/usr/bin/env python3
+"""External config profile: one extra Git repository that customises a build (stdlib only).
+
+Workflow input `config_profile`:
+    https://github.com/USER/REPO[@branch_or_tag][:subdir]
+
+The profile mirrors the config/ folder of this repository (every entry is optional):
+    profile.env              MODE=append (default) | MODE=replace
+    openwrt/{seed.config,packages.txt,sources.txt,diy-part1.sh,diy-part2.sh,files/}
+    image-files/
+    kernel/{config.fragment,modules.txt,modules-remove.txt,patches/,external/}
+
+Sub-commands:
+    fetch  --url URL --out FILE.tar.gz
+        Clone ONCE, keep only the entries listed above and pack them. The first job uploads this
+        snapshot as an artifact, so later pushes / force-pushes to the profile repository cannot
+        change (or break) a build that is already running.
+    apply  --archive FILE.tar.gz [--workspace DIR] [--kernel-mode compile|release|ophub]
+        Apply the snapshot to a freshly checked out workspace (run once per job).
+
+MODE=append   text files are appended, folders are merged (profile wins on equal names) and
+              diy-part*.sh are stored next to the built-in scripts as diy-part*.extra.sh.
+MODE=replace  every file / folder present in the profile replaces its counterpart.
+"""
+import argparse
+import io
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tarfile
+import tempfile
+import time
+
+PROFILE_ENV = "profile.env"
+TEXT_FILES = {
+    "openwrt/seed.config": "config/openwrt/seed.config",
+    "openwrt/packages.txt": "config/openwrt/packages.txt",
+    "openwrt/sources.txt": "config/openwrt/sources.txt",
+    "kernel/config.fragment": "config/kernel/config.fragment",
+    "kernel/modules.txt": "config/kernel/modules.txt",
+    "kernel/modules-remove.txt": "config/kernel/modules-remove.txt",
+}
+SCRIPTS = {
+    "openwrt/diy-part1.sh": "config/openwrt/diy-part1.sh",
+    "openwrt/diy-part2.sh": "config/openwrt/diy-part2.sh",
+}
+DIRS = {
+    "openwrt/files": "config/openwrt/files",
+    "image-files": "config/image-files",
+    "kernel/patches": "config/kernel/patches",
+    "kernel/external": "config/kernel/external",
+}
+# folders whose etc/uci-defaults/* get +x
+OVERLAY_DIRS = ("openwrt/files", "image-files")
+MARKER = b"# --- config_profile ---\n"
+FORMAT_HINT = "https://github.com/USER/REPO[@branch_or_tag][:subdir]"
+
+URL_RE = re.compile(
+    r"^https://github\.com/"
+    r"(?P<owner>[A-Za-z0-9][A-Za-z0-9_-]*)/"
+    r"(?P<repo>[A-Za-z0-9._-]+?)(?:\.git)?/?"
+    r"(?:@(?P<ref>[^:@]+))?"
+    r"(?::(?P<subdir>[^:@]+))?$")
+REF_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/+-]*$")
+SUBDIR_RE = re.compile(r"^[A-Za-z0-9._/-]+$")
+
+
+class ProfileError(Exception):
+    pass
+
+
+def warn(msg):
+    print(f"::warning::config_profile: {msg}")
+
+
+def parse_profile_url(text):
+    """Return {url, owner, repo, clone_url, ref, subdir}; raise ValueError (message for the user)."""
+    raw = (text or "").strip()
+    m = URL_RE.match(raw)
+    if not m or m.group("repo") in (".", ".."):
+        hint = ""
+        if "/tree/" in raw or "/blob/" in raw:
+            hint = " Jangan menyalin URL /tree/... dari browser; tulis branch sebagai @branch dan folder sebagai :subdir."
+        raise ValueError(f"format tidak valid: '{raw}'. Gunakan {FORMAT_HINT}.{hint}")
+    ref = m.group("ref") or ""
+    if ref and (not REF_RE.match(ref) or ".." in ref or "//" in ref or ref.endswith(("/", ".", ".lock"))):
+        raise ValueError(f"nama branch/tag tidak valid: '{ref}'.")
+    subdir = m.group("subdir") or ""
+    if subdir:
+        if subdir.startswith("/") or not SUBDIR_RE.match(subdir):
+            raise ValueError(f"subdir tidak valid: '{subdir}' (path relatif, tanpa spasi).")
+        subdir = subdir.rstrip("/")
+        if any(part in ("", ".", "..") for part in subdir.split("/")):
+            raise ValueError(f"subdir tidak valid: '{subdir}' (tidak boleh berisi '.', '..' atau '//').")
+    owner, repo = m.group("owner"), m.group("repo")
+    return {"url": raw, "owner": owner, "repo": repo, "ref": ref, "subdir": subdir,
+            "clone_url": f"https://github.com/{owner}/{repo}"}
+
+
+def clone(info, dest, attempts=3):
+    """One shallow clone (retried only for transient errors). Returns the commit SHA."""
+    cmd = ["git", "clone", "--quiet", "--depth=1", "--single-branch"]
+    if info["ref"]:
+        cmd += ["--branch", info["ref"]]
+    cmd += ["--", info["clone_url"], dest]
+    env = dict(os.environ, GIT_TERMINAL_PROMPT="0")
+    message = ""
+    for attempt in range(1, attempts + 1):
+        res = subprocess.run(cmd, capture_output=True, text=True, env=env)
+        if res.returncode == 0:
+            return subprocess.run(["git", "-C", dest, "rev-parse", "HEAD"], check=True,
+                                  capture_output=True, text=True).stdout.strip()
+        message = (res.stderr or res.stdout).strip()
+        shutil.rmtree(dest, ignore_errors=True)
+        permanent = ("not found", "could not read Username", "Authentication failed")
+        if attempt == attempts or any(p in message for p in permanent):
+            break
+        time.sleep(5 * attempt)
+    raise ProfileError(f"gagal clone {info['clone_url']}" + (f" @{info['ref']}" if info["ref"] else "") +
+                       f": {message[-300:]} (repo harus publik, dan branch/tag harus ada).")
+
+
+def parse_env(text):
+    mode = "append"
+    for line in text.splitlines():
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("export "):
+            line = line[len("export "):].strip()
+        key, sep, value = line.partition("=")
+        key = key.strip()
+        value = value.split("#", 1)[0].strip().strip("\"'")
+        if not sep or key != "MODE":
+            warn(f"baris profile.env diabaikan: '{line}'")
+            continue
+        mode = value.lower()
+        if mode not in ("append", "replace"):
+            raise ProfileError(f"profile.env: MODE harus append atau replace (bukan '{value}').")
+    return mode
+
+
+def find_items(base):
+    """Recognised entries of the profile folder (type checked, symlinked entry points rejected)."""
+    for parent in ("openwrt", "kernel"):
+        path = os.path.join(base, parent)
+        if os.path.lexists(path) and (os.path.islink(path) or not os.path.isdir(path)):
+            raise ProfileError(f"'{parent}' harus berupa folder biasa.")
+    items = []
+    for rel in [PROFILE_ENV, *TEXT_FILES, *SCRIPTS]:
+        path = os.path.join(base, rel)
+        if os.path.lexists(path):
+            if os.path.islink(path) or not os.path.isfile(path):
+                raise ProfileError(f"'{rel}' harus berupa file biasa (bukan folder / symlink).")
+            items.append(rel)
+    for rel in DIRS:
+        path = os.path.join(base, rel)
+        if os.path.lexists(path):
+            if os.path.islink(path) or not os.path.isdir(path):
+                raise ProfileError(f"'{rel}' harus berupa folder biasa (bukan file / symlink).")
+            items.append(rel)
+    return items
+
+
+def warn_unknown(base):
+    """Typos such as openwrt/package.txt would otherwise be ignored silently."""
+    known = {PROFILE_ENV, *TEXT_FILES, *SCRIPTS, *DIRS, "openwrt", "kernel"}
+    for parent in ("", "openwrt", "kernel"):
+        folder = os.path.join(base, parent)
+        if not os.path.isdir(folder):
+            continue
+        for name in sorted(os.listdir(folder)):
+            rel = f"{parent}/{name}" if parent else name
+            lowered = name.lower()
+            if (rel in known or name.startswith(".") or lowered.startswith(("readme", "license"))
+                    or lowered.endswith((".md", ".sample"))):
+                continue
+            warn(f"'{rel}' tidak dikenali dan diabaikan (cek ejaan / struktur di docs/CONFIG-PROFILE.md).")
+
+
+def normalise_text(path):
+    """Files edited on Windows: drop a UTF-8 BOM and turn CRLF into LF (a CRLF script cannot run)."""
+    with open(path, "rb") as fh:
+        data = fh.read()
+    clean = data[3:] if data.startswith(b"\xef\xbb\xbf") else data
+    clean = clean.replace(b"\r\n", b"\n")
+    if clean != data:
+        with open(path, "wb") as fh:
+            fh.write(clean)
+
+
+def is_uci_default(rel_dir, root, name):
+    rel = os.path.relpath(os.path.join(root, name), rel_dir).replace(os.sep, "/")
+    return rel.startswith("etc/uci-defaults/")
+
+
+def stage(base, items, staging):
+    """Copy the recognised entries into `staging` and normalise the text files."""
+    for rel in items:
+        src, dst = os.path.join(base, rel), os.path.join(staging, rel)
+        os.makedirs(os.path.dirname(dst), exist_ok=True)
+        if rel in DIRS:
+            shutil.copytree(src, dst, symlinks=True, ignore=shutil.ignore_patterns(".git"))
+        else:
+            shutil.copy2(src, dst)
+            normalise_text(dst)
+    for rel in OVERLAY_DIRS:
+        top = os.path.join(staging, rel)
+        for root, _dirs, files in os.walk(top):
+            for name in files:
+                path = os.path.join(root, name)
+                if not os.path.islink(path) and is_uci_default(top, root, name):
+                    normalise_text(path)
+    bash = shutil.which("bash")
+    for rel in SCRIPTS:
+        if rel in items and bash:
+            res = subprocess.run([bash, "-n", os.path.join(staging, rel)], capture_output=True, text=True)
+            if res.returncode != 0:
+                raise ProfileError(f"{rel} memiliki kesalahan sintaks bash: {res.stderr.strip()[-300:]}")
+
+
+def fetch(url, out):
+    """Clone the profile once and write the snapshot archive. Returns the metadata dict."""
+    try:
+        info = parse_profile_url(url)
+    except ValueError as exc:
+        raise ProfileError(str(exc)) from None
+    with tempfile.TemporaryDirectory(prefix="profile-") as tmp:
+        repo_dir = os.path.join(tmp, "repo")
+        commit = clone(info, repo_dir)
+        base = os.path.join(repo_dir, info["subdir"]) if info["subdir"] else repo_dir
+        root = os.path.realpath(repo_dir)
+        if os.path.realpath(base) != root and not os.path.realpath(base).startswith(root + os.sep):
+            raise ProfileError("subdir menunjuk ke luar repo (symlink).")
+        if not os.path.isdir(base):
+            raise ProfileError(f"subdir '{info['subdir']}' tidak ada di repo profil.")
+        items = find_items(base)
+        warn_unknown(base)  # before the check below: a typo is the usual reason for an "empty" profile
+        if not [i for i in items if i != PROFILE_ENV]:
+            raise ProfileError("tidak ada isi profil yang dikenali (cek subdir dan struktur folder; "
+                               "lihat docs/CONFIG-PROFILE.md).")
+        mode = "append"
+        if PROFILE_ENV in items:
+            with open(os.path.join(base, PROFILE_ENV), encoding="utf-8-sig", errors="replace") as fh:
+                mode = parse_env(fh.read())
+        meta = {"url": info["url"], "ref": info["ref"], "subdir": info["subdir"], "commit": commit,
+                "mode": mode, "items": items}
+        staging = os.path.join(tmp, "stage")
+        stage(base, items, staging)
+
+        def anonymous(member):
+            member.uid = member.gid = 0
+            member.uname = member.gname = ""
+            return member
+
+        os.makedirs(os.path.dirname(os.path.abspath(out)), exist_ok=True)
+        payload = json.dumps(meta, indent=2).encode("utf-8")
+        with tarfile.open(out, "w:gz") as tar:
+            entry = tarfile.TarInfo("profile.json")
+            entry.size = len(payload)
+            entry.mtime = int(time.time())
+            tar.addfile(entry, io.BytesIO(payload))
+            tar.add(staging, arcname="profile", filter=anonymous)
+    return meta
+
+
+def extract(archive, dest):
+    with tarfile.open(archive, "r:gz") as tar:
+        if hasattr(tarfile, "tar_filter"):
+            tar.extractall(dest, filter="tar")
+            return
+        for member in tar.getmembers():  # older Python without extraction filters
+            if member.name.startswith("/") or ".." in member.name.split("/"):
+                raise ProfileError(f"arsip profil berisi path tidak aman: {member.name}")
+        tar.extractall(dest)
+
+
+def remove(path):
+    if os.path.islink(path) or os.path.isfile(path):
+        os.unlink(path)
+    elif os.path.isdir(path):
+        shutil.rmtree(path)
+
+
+def append_text(src, dst):
+    base = b""
+    if os.path.isfile(dst):
+        with open(dst, "rb") as fh:
+            base = fh.read()
+    with open(src, "rb") as fh:
+        added = fh.read()
+    if base:
+        base = base.rstrip(b"\n") + b"\n\n" + MARKER
+    data = base + added
+    if data and not data.endswith(b"\n"):
+        data += b"\n"
+    remove(dst)
+    with open(dst, "wb") as fh:
+        fh.write(data)
+
+
+def merge_tree(src, dst):
+    """Copy src over dst without ever writing through a symlink."""
+    if os.path.islink(dst) or os.path.isfile(dst):
+        os.unlink(dst)
+    os.makedirs(dst, exist_ok=True)
+    for name in sorted(os.listdir(src)):
+        source, target = os.path.join(src, name), os.path.join(dst, name)
+        if os.path.isdir(source) and not os.path.islink(source):
+            merge_tree(source, target)
+            continue
+        if os.path.isdir(target) and not os.path.islink(target):
+            raise ProfileError(f"konflik: '{target}' adalah folder di repo utama tetapi file/symlink di profil.")
+        remove(target)
+        if os.path.islink(source):
+            os.symlink(os.readlink(source), target)
+        else:
+            shutil.copy2(source, target)
+
+
+def chmod_uci_defaults(workspace):
+    for rel in OVERLAY_DIRS:
+        folder = os.path.join(workspace, DIRS[rel], "etc", "uci-defaults")
+        for root, _dirs, files in os.walk(folder):
+            for name in files:
+                path = os.path.join(root, name)
+                if not os.path.islink(path):
+                    os.chmod(path, 0o755)
+
+
+def apply(archive, workspace, kernel_mode="compile"):
+    """Apply the snapshot to the workspace. Returns the metadata dict."""
+    if not os.path.isfile(archive):
+        raise ProfileError(f"arsip profil tidak ditemukan: {archive}")
+    with tempfile.TemporaryDirectory(prefix="profile-") as tmp:
+        extract(archive, tmp)
+        with open(os.path.join(tmp, "profile.json"), encoding="utf-8") as fh:
+            meta = json.load(fh)
+        base, replace = os.path.join(tmp, "profile"), meta["mode"] == "replace"
+        print(f"config_profile: {meta['url']} (commit {meta['commit'][:12]}, MODE={meta['mode']})")
+        for rel in meta["items"]:
+            src = os.path.join(base, rel)
+            if rel == PROFILE_ENV:
+                continue
+            if rel in TEXT_FILES:
+                target, action = TEXT_FILES[rel], "replace" if replace else "append"
+            elif rel in SCRIPTS:
+                target = SCRIPTS[rel] if replace else SCRIPTS[rel][:-len(".sh")] + ".extra.sh"
+                action = "replace" if replace else "run after"
+            else:
+                target, action = DIRS[rel], "replace" if replace else "merge"
+            dst = os.path.join(workspace, target)
+            os.makedirs(os.path.dirname(dst), exist_ok=True)
+            if action == "append":
+                append_text(src, dst)
+            elif action == "merge":
+                merge_tree(src, dst)
+            else:
+                remove(dst)
+                if rel in DIRS:
+                    shutil.copytree(src, dst, symlinks=True)
+                else:
+                    shutil.copy2(src, dst)
+            print(f"  {action:9s} {rel} -> {target}")
+        chmod_uci_defaults(workspace)
+        if kernel_mode != "compile" and any(i.startswith("kernel/") for i in meta["items"]):
+            warn(f"folder kernel/ diabaikan karena kernel_mode={kernel_mode} (tidak ada kernel yang dibangun).")
+    return meta
+
+
+def write_outputs(meta):
+    path = os.environ.get("GITHUB_OUTPUT")
+    if not path:
+        return
+    with open(path, "a", encoding="utf-8") as fh:
+        fh.write(f"mode={meta['mode']}\n"
+                 f"commit={meta['commit']}\n"
+                 f"items={' '.join(i for i in meta['items'] if i != PROFILE_ENV)}\n")
+
+
+def main():
+    ap = argparse.ArgumentParser(description="External config profile")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    f = sub.add_parser("fetch")
+    f.add_argument("--url", required=True)
+    f.add_argument("--out", required=True)
+    a = sub.add_parser("apply")
+    a.add_argument("--archive", required=True)
+    a.add_argument("--workspace", default=os.environ.get("GITHUB_WORKSPACE", "."))
+    a.add_argument("--kernel-mode", default="compile")
+    args = ap.parse_args()
+    try:
+        if args.cmd == "fetch":
+            meta = fetch(args.url, args.out)
+            write_outputs(meta)
+            print(f"config_profile: snapshot commit {meta['commit'][:12]} (MODE={meta['mode']}): "
+                  f"{', '.join(meta['items'])}")
+        else:
+            apply(args.archive, args.workspace, args.kernel_mode or "compile")
+    except (ProfileError, OSError, tarfile.TarError) as exc:
+        print(f"::error::config_profile: {exc}", file=sys.stderr)
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()
+''',
+    'scripts/run_summary.py': r'''#!/usr/bin/env python3
+"""Run description: job summary + notice annotation shown on the workflow run page (stdlib only).
+
+    run_summary.py image      # workflow: Build OpenWrt stable system image
+    run_summary.py kernel     # workflow: Compile kernel (custom)
+
+Workflow inputs arrive as IN_<NAME>, values computed by earlier steps as PLAN_<NAME> and
+PROFILE_<NAME>. Only inputs that were actually filled in are listed; the rest are named in one line.
+(`run-name:` cannot show computed values such as the rootfs fingerprint, so they appear here.)
+"""
+import os
+import re
+import sys
+
+# inputs shown in the "extra content" section: name -> how to split it into list items
+ROOTFS_INPUTS = (("extra_packages", "packages"), ("extra_sources", "lines"),
+                 ("extra_config", "lines"), ("uci_defaults_inline", "raw"))
+KERNEL_INPUTS = (("kernel_modules_extra", "lines"), ("kernel_modules_remove", "words"),
+                 ("kernel_config_extra", "lines"))
+
+
+def env(name, default=""):
+    return os.environ.get(name, "").strip() or default
+
+
+def inp(name, default=""):
+    return env("IN_" + name.upper(), default)
+
+
+def code(value):
+    value = " ".join(str(value).split())
+    return f"`` {value} ``" if "`" in value else f"`{value}`"
+
+
+def table(rows):
+    lines = ["| Item | Nilai |", "|---|---|"]
+    for key, value in rows:
+        escaped = value.replace("|", "\\|")
+        lines.append(f"| **{key}** | {escaped} |")
+    return lines
+
+
+def items_of(value, how):
+    if how == "raw":
+        return [value]
+    pattern = r"[;\n]+" if how == "lines" else r"[\s,;]+"
+    return [x.strip() for x in re.split(pattern, value) if x.strip()]
+
+
+def package_lines(value):
+    added, removed, module = [], [], []
+    for token in items_of(value, "words"):
+        if token.startswith("-"):
+            removed.append(token[1:])
+        elif token.endswith(":m"):
+            module.append(token.lstrip("+")[:-2])
+        else:
+            added.append(token.lstrip("+"))
+    out = []
+    for label, names in (("Paket ditambah", added), ("Paket dihapus", removed), ("Paket hanya dibuild (:m)", module)):
+        if names:
+            out.append(f"**{label}:** " + ", ".join(code(n) for n in names))
+            out.append("")
+    return out
+
+
+def extras_section(inputs):
+    out, empty = [], []
+    for name, how in inputs:
+        value = inp(name)
+        if not value:
+            empty.append(name)
+            continue
+        if how == "packages":
+            out += package_lines(value)
+            continue
+        out.append(f"**{name}**")
+        out.append("")
+        out += [f"- {code(item)}" for item in items_of(value, how)]
+        out.append("")
+    if out:
+        out = ["#### Tambahan pada run ini", ""] + out
+    if empty:
+        out.append("Tidak diisi: " + ", ".join(f"`{n}`" for n in empty))
+    return out
+
+
+def profile_rows():
+    url = inp("config_profile")
+    if not url:
+        return [("Config profile", "tidak dipakai (hanya folder `config/` repo ini)")]
+    detail = code(url)
+    if env("PROFILE_COMMIT"):
+        detail += f" · `MODE={env('PROFILE_MODE', 'append')}` · commit `{env('PROFILE_COMMIT')[:12]}`"
+    rows = [("Config profile", detail)]
+    if env("PROFILE_ITEMS"):
+        rows.append(("Isi profil", ", ".join(code(i) for i in env("PROFILE_ITEMS").split())))
+    return rows
+
+
+def signature_name():
+    return (env("PLAN_SIGNATURE") or inp("signature", "custom")).lstrip("-") or "custom"
+
+
+def image_report():
+    mode = inp("kernel_mode", "compile")
+    signature = signature_name()
+    ref = env("PLAN_REF", inp("openwrt_release", "latest-stable"))
+    boards = env("PLAN_BOARDS", "?")
+    fp = env("PLAN_FP")
+    cached = env("PLAN_CACHED") == "true"
+    rootfs = "dipakai ulang dari `rootfs_cache`" if cached else "dibangun pada run ini"
+    sign_text = (f"kernel `-{signature}` · banner image `{signature}`" if mode == "compile"
+                 else f"banner image `{signature}` (kernel `{mode}` memakai nama aslinya)")
+    rows = [
+        ("OpenWrt", code(ref) + (f" · commit `{env('PLAN_SHA')[:12]}`" if env("PLAN_SHA") else "")),
+        ("Rootfs", f"{rootfs} · sidik jari `{fp}`" if fp else rootfs),
+        ("Board", f"{code(inp('openwrt_board', 'all'))} → **{boards}** board"),
+        ("Kernel", f"mode `{mode}` · seri `{inp('openwrt_kernel', '?')}` · keluarga `kernel_{inp('kernel_usage', 'stable')}`"),
+        ("Signature", sign_text),
+        ("LAN IP", code(inp("openwrt_ip", "192.168.1.1"))),
+        ("Ukuran rootfs", code(inp("openwrt_size") + " MiB") if inp("openwrt_size") else "default OPHUB"),
+    ]
+    if mode == "compile":
+        rows.append(("Publikasi kernel", "Release `kernel_" + inp("kernel_usage", "stable") + "`"
+                     if inp("kernel_publish", "true") == "true" else "tidak (hanya artifact)"))
+        if inp("module_failure", "stop") != "stop":
+            rows.append(("Modul gagal", "dilewati (`module_failure=skip`)"))
+    rows += profile_rows()
+    title = f"OpenWrt {ref} · -{signature}"
+    notice = f"OpenWrt {ref} · {boards} board · signature -{signature}"
+    if fp:
+        notice += f" · rootfs {fp} ({'dipakai ulang' if cached else 'dibangun'})"
+    inputs = ROOTFS_INPUTS + (KERNEL_INPUTS if mode == "compile" else ())
+    return title, rows, extras_section(inputs), notice
+
+
+def kernel_report():
+    signature = signature_name()
+    version = inp("kernel_version", "6.18.y")
+    usage = inp("kernel_usage", "stable")
+    rows = [
+        ("Seri kernel", code(version)),
+        ("Signature", f"`uname -r` berakhiran `-{signature}`"),
+        ("Tujuan", f"Release `kernel_{usage}` + artifact" if inp("upload_release", "true") == "true"
+         else "artifact saja"),
+        ("Sumber · toolchain", f"{code(inp('kernel_source', '?'))} · {code(inp('kernel_toolchain', '?'))}"),
+        ("Paket · flavor", f"{code(inp('kernel_package', 'all'))} · {code(inp('config_flavor', 'stable'))}"),
+        ("Docker image", code(inp("docker_image", "?"))),
+    ]
+    if inp("module_failure", "stop") != "stop":
+        rows.append(("Modul gagal", "dilewati (`module_failure=skip`)"))
+    rows += profile_rows()
+    title = f"Kernel {version} · -{signature}"
+    notice = f"Kernel {version} · signature -{signature} · kernel_{usage}"
+    return title, rows, extras_section(KERNEL_INPUTS), notice
+
+
+def main():
+    if len(sys.argv) != 2 or sys.argv[1] not in ("image", "kernel"):
+        print(__doc__)
+        sys.exit(2)
+    title, rows, extras, notice = (image_report if sys.argv[1] == "image" else kernel_report)()
+
+    out = ["", f"## {title}", ""]  # leading blank line: other steps may have written a list just before
+    if inp("check_only") == "true":
+        out += ["> **MODE CEK SAJA** - tidak ada compile, upload, atau Release.", ""]
+    out += table(rows) + [""] + extras
+    text = "\n".join(out) + "\n"
+
+    path = os.environ.get("GITHUB_STEP_SUMMARY")
+    if path:
+        with open(path, "a", encoding="utf-8") as fh:
+            fh.write(text)
+    else:
+        print(text)
+    for label, value in (("", notice), ("Config profile", inp("config_profile"))):
+        if not value:
+            continue
+        if label and env("PROFILE_COMMIT"):
+            value = f"{value} (MODE={env('PROFILE_MODE')}, commit {env('PROFILE_COMMIT')[:12]})"
+        escaped = value.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+        print(f"::notice title={label or 'Rencana run'}::{escaped}")
+
+
+if __name__ == "__main__":
+    main()
+''',
+    'tests/test_config_profile.py': r'''"""Tests for scripts/config_profile.py (external config profile) and the changes around it:
+the single `signature` input, `config_profile` / `openwrt_size` validation, the fingerprint, the run
+description and the structure of the workflows.
+
+The profile "repository" is a real local Git repository: `url.<base>.insteadOf` makes
+https://github.com/USER/REPO resolve to a directory under a temp folder, so `fetch` runs unmodified.
+
+Run from the repository root:   python3 -m unittest discover -s tests -v
+"""
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tarfile
+import tempfile
+import unittest
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+SCRIPTS = os.path.join(ROOT, "scripts")
+sys.path.insert(0, SCRIPTS)
+import config_profile  # noqa: E402
+
+
+def write(path, text, mode=None):
+    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+    with open(path, "w", encoding="utf-8", newline="") as fh:
+        fh.write(text)
+    if mode:
+        os.chmod(path, mode)
+
+
+def read(path):
+    with open(path, encoding="utf-8") as fh:
+        return fh.read()
+
+
+def script(name, *args, env=None, cwd=None):
+    return subprocess.run([sys.executable, os.path.join(SCRIPTS, name), *args], capture_output=True, text=True,
+                          env=env or os.environ, cwd=cwd)
+
+
+class ParseUrlTest(unittest.TestCase):
+    def test_accepted_forms(self):
+        cases = {
+            "https://github.com/me/prof": ("me", "prof", "", ""),
+            "https://github.com/me/prof.git": ("me", "prof", "", ""),
+            "https://github.com/me/prof/": ("me", "prof", "", ""),
+            "https://github.com/me/prof@main": ("me", "prof", "main", ""),
+            "https://github.com/me/prof@v1.2.3": ("me", "prof", "v1.2.3", ""),
+            "https://github.com/me/prof@feature/x": ("me", "prof", "feature/x", ""),
+            "https://github.com/me/prof:profiles/s905x3": ("me", "prof", "", "profiles/s905x3"),
+            "https://github.com/me/prof@dev:profiles/a/": ("me", "prof", "dev", "profiles/a"),
+            "  https://github.com/me/prof@dev  ": ("me", "prof", "dev", ""),
+        }
+        for text, (owner, repo, ref, subdir) in cases.items():
+            info = config_profile.parse_profile_url(text)
+            self.assertEqual((info["owner"], info["repo"], info["ref"], info["subdir"]), (owner, repo, ref, subdir), text)
+            self.assertEqual(info["clone_url"], f"https://github.com/{owner}/{repo}")
+
+    def test_rejected_forms(self):
+        for text in ("", "http://github.com/me/prof", "https://gitlab.com/me/prof", "https://github.com/me",
+                     "https://github.com/me/prof@", "https://github.com/me/prof:", "git@github.com:me/prof.git",
+                     "https://github.com/me/prof@-evil", "https://github.com/me/prof@a..b",
+                     "https://github.com/me/prof@a b", "https://github.com/me/prof:/abs",
+                     "https://github.com/me/prof:../x", "https://github.com/me/prof:a/../b",
+                     "https://github.com/me/prof:a b", "https://github.com/me/prof@a:b:c",
+                     "https://github.com/-me/prof", "https://github.com/me/.."):
+            with self.assertRaises(ValueError, msg=text):
+                config_profile.parse_profile_url(text)
+
+    def test_browser_url_gets_a_hint(self):
+        with self.assertRaises(ValueError) as ctx:
+            config_profile.parse_profile_url("https://github.com/me/prof/tree/main/x")
+        self.assertIn("@branch", str(ctx.exception))
+
+
+class GitCase(unittest.TestCase):
+    """Local 'GitHub': repos live in <base>/<owner>/<repo>."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="profile-test-")
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        self.hub = os.path.join(self.tmp, "hub")
+        self.env = dict(os.environ, GIT_CONFIG_COUNT="1", GIT_CONFIG_KEY_0=f"url.file://{self.hub}/.insteadOf",
+                        GIT_CONFIG_VALUE_0="https://github.com/", GIT_TERMINAL_PROMPT="0",
+                        GITHUB_OUTPUT=os.path.join(self.tmp, "output.txt"))
+        self.env.pop("GITHUB_WORKSPACE", None)
+
+    def git(self, repo, *args):
+        return subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false",
+                               "-C", repo, *args], check=True, capture_output=True, text=True).stdout.strip()
+
+    def make_repo(self, files, name="prof", branch="main"):
+        repo = os.path.join(self.hub, "me", name)
+        os.makedirs(repo)
+        subprocess.run(["git", "init", "-q", "-b", branch, repo], check=True)
+        self.commit(repo, files)
+        return repo
+
+    def commit(self, repo, files, message="update"):
+        for rel, text in files.items():
+            write(os.path.join(repo, rel), text)
+        self.git(repo, "add", "-A")
+        self.git(repo, "commit", "-q", "-m", message)
+        return self.git(repo, "rev-parse", "HEAD")
+
+    def workspace(self, name="ws"):
+        ws = os.path.join(self.tmp, name)
+        shutil.rmtree(ws, ignore_errors=True)
+        cfg = os.path.join(ws, "config")
+        write(os.path.join(cfg, "openwrt", "seed.config"), "CONFIG_A=y\n")
+        write(os.path.join(cfg, "openwrt", "packages.txt"), "luci\n")  # no trailing "\n" issue tested separately
+        write(os.path.join(cfg, "openwrt", "sources.txt"), "feed base https://example.com/base.git")
+        write(os.path.join(cfg, "openwrt", "diy-part1.sh"), "set -e\necho base1\nexit 0\n")
+        write(os.path.join(cfg, "openwrt", "diy-part2.sh"), "echo base2\n")
+        write(os.path.join(cfg, "openwrt", "files", "etc", "keep.conf"), "keep\n")
+        write(os.path.join(cfg, "openwrt", "files", "etc", "uci-defaults", "10-base"), "# base\n", 0o755)
+        write(os.path.join(cfg, "image-files", "etc", "banner"), "base\n")
+        write(os.path.join(cfg, "kernel", "config.fragment"), "CONFIG_K=y\n")
+        write(os.path.join(cfg, "kernel", "modules.txt"), "mod1|https://example.com/m1.git\n")
+        write(os.path.join(cfg, "kernel", "modules-remove.txt"), "")
+        write(os.path.join(cfg, "kernel", "patches", "README.md"), "base\n")
+        write(os.path.join(cfg, "kernel", "external", "README.md"), "base\n")
+        return ws
+
+    def fetch(self, url, out=None):
+        out = out or os.path.join(self.tmp, "snap.tar.gz")
+        return script("config_profile.py", "fetch", "--url", url, "--out", out, env=self.env), out
+
+    def apply(self, archive, ws, kernel_mode="compile"):
+        return script("config_profile.py", "apply", "--archive", archive, "--workspace", ws,
+                      "--kernel-mode", kernel_mode, env=self.env)
+
+    def run_ok(self, url, ws=None, kernel_mode="compile"):
+        proc, out = self.fetch(url)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        ws = ws or self.workspace()
+        proc = self.apply(out, ws, kernel_mode)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        return ws, proc
+
+
+FULL_PROFILE = {
+    "profile.env": "# comment\nMODE=append\n",
+    "openwrt/seed.config": "CONFIG_B=y",
+    "openwrt/packages.txt": "luci-app-x\n-ppp\n",
+    "openwrt/sources.txt": "feed extra https://example.com/extra.git\n",
+    "openwrt/diy-part1.sh": "echo profile1\nexit 0\n",
+    "openwrt/diy-part2.sh": "echo profile2\n",
+    "openwrt/files/etc/profile.conf": "p\n",
+    "openwrt/files/etc/uci-defaults/20-profile": "# profile\n",
+    "image-files/etc/banner": "profile\n",
+    "image-files/etc/uci-defaults/30-img": "# img\n",
+    "kernel/config.fragment": "CONFIG_P=m\n",
+    "kernel/modules.txt": "mod2|https://example.com/m2.git\n",
+    "kernel/modules-remove.txt": "oldmod\n",
+    "kernel/patches/fix.patch": "--- a\n+++ b\n",
+    "kernel/external/drv/Makefile": "obj-m += drv.o\n",
+}
+
+
+class AppendModeTest(GitCase):
+    def test_text_files_are_appended_with_a_newline_separator(self):
+        self.make_repo(FULL_PROFILE)
+        ws, _ = self.run_ok("https://github.com/me/prof")
+        cfg = os.path.join(ws, "config")
+        packages = read(os.path.join(cfg, "openwrt", "packages.txt"))
+        self.assertTrue(packages.startswith("luci\n"))
+        self.assertIn("\nluci-app-x\n-ppp\n", packages)
+        self.assertTrue(packages.endswith("\n"))
+        # the base file had no trailing newline: the last base line must not be glued to the profile
+        sources = read(os.path.join(cfg, "openwrt", "sources.txt"))
+        self.assertIn("feed base https://example.com/base.git\n", sources)
+        self.assertIn("feed extra https://example.com/extra.git\n", sources)
+        self.assertEqual(read(os.path.join(cfg, "openwrt", "seed.config")).splitlines()[-1], "CONFIG_B=y")
+        self.assertIn("CONFIG_P=m", read(os.path.join(cfg, "kernel", "config.fragment")))
+        self.assertIn("CONFIG_K=y", read(os.path.join(cfg, "kernel", "config.fragment")))
+        self.assertIn("mod2|", read(os.path.join(cfg, "kernel", "modules.txt")))
+        self.assertEqual(read(os.path.join(cfg, "kernel", "modules-remove.txt")), "oldmod\n")
+
+    def test_diy_scripts_are_not_merged_but_kept_separate(self):
+        self.make_repo(FULL_PROFILE)
+        ws, _ = self.run_ok("https://github.com/me/prof")
+        cfg = os.path.join(ws, "config", "openwrt")
+        self.assertEqual(read(os.path.join(cfg, "diy-part1.sh")), "set -e\necho base1\nexit 0\n")
+        self.assertEqual(read(os.path.join(cfg, "diy-part2.sh")), "echo base2\n")
+        self.assertEqual(read(os.path.join(cfg, "diy-part1.extra.sh")), "echo profile1\nexit 0\n")
+        self.assertEqual(read(os.path.join(cfg, "diy-part2.extra.sh")), "echo profile2\n")
+
+    def test_directories_are_merged_and_uci_defaults_become_executable(self):
+        self.make_repo(FULL_PROFILE)
+        ws, _ = self.run_ok("https://github.com/me/prof")
+        cfg = os.path.join(ws, "config")
+        self.assertEqual(read(os.path.join(cfg, "openwrt", "files", "etc", "keep.conf")), "keep\n")  # base kept
+        self.assertEqual(read(os.path.join(cfg, "openwrt", "files", "etc", "profile.conf")), "p\n")
+        self.assertEqual(read(os.path.join(cfg, "image-files", "etc", "banner")), "profile\n")  # profile wins
+        self.assertTrue(os.path.isfile(os.path.join(cfg, "kernel", "patches", "README.md")))
+        self.assertTrue(os.path.isfile(os.path.join(cfg, "kernel", "patches", "fix.patch")))
+        self.assertTrue(os.path.isfile(os.path.join(cfg, "kernel", "external", "drv", "Makefile")))
+        for rel in ("openwrt/files/etc/uci-defaults/20-profile", "image-files/etc/uci-defaults/30-img"):
+            self.assertTrue(os.access(os.path.join(cfg, rel), os.X_OK), rel)
+
+    def test_mode_defaults_to_append_without_profile_env(self):
+        files = dict(FULL_PROFILE)
+        del files["profile.env"]
+        self.make_repo(files)
+        proc, out = self.fetch("https://github.com/me/prof")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        with tarfile.open(out) as tar:
+            meta = json.load(tar.extractfile("profile.json"))
+        self.assertEqual(meta["mode"], "append")
+        self.assertNotIn("profile.env", meta["items"])
+
+    def test_outputs_for_the_workflow(self):
+        repo = self.make_repo(FULL_PROFILE)
+        proc, _ = self.fetch("https://github.com/me/prof")
+        self.assertEqual(proc.returncode, 0)
+        outputs = read(self.env["GITHUB_OUTPUT"])
+        self.assertIn("mode=append", outputs)
+        self.assertIn(f"commit={self.git(repo, 'rev-parse', 'HEAD')}", outputs)
+        self.assertIn("openwrt/packages.txt", outputs)
+
+
+class ReplaceModeTest(GitCase):
+    def test_present_files_and_directories_replace_their_counterparts(self):
+        self.make_repo({
+            "profile.env": "MODE=replace\n",
+            "openwrt/packages.txt": "only-this\n",
+            "openwrt/diy-part1.sh": "echo replaced\n",
+            "openwrt/files/etc/new.conf": "new\n",
+            "kernel/patches/new.patch": "p\n",
+        })
+        ws, _ = self.run_ok("https://github.com/me/prof")
+        cfg = os.path.join(ws, "config")
+        self.assertEqual(read(os.path.join(cfg, "openwrt", "packages.txt")), "only-this\n")
+        self.assertEqual(read(os.path.join(cfg, "openwrt", "diy-part1.sh")), "echo replaced\n")
+        self.assertFalse(os.path.exists(os.path.join(cfg, "openwrt", "diy-part1.extra.sh")))
+        # the whole directory is replaced ...
+        self.assertFalse(os.path.exists(os.path.join(cfg, "openwrt", "files", "etc", "keep.conf")))
+        self.assertTrue(os.path.isfile(os.path.join(cfg, "openwrt", "files", "etc", "new.conf")))
+        self.assertFalse(os.path.exists(os.path.join(cfg, "kernel", "patches", "README.md")))
+        # ... and what the profile does not mention is untouched
+        self.assertEqual(read(os.path.join(cfg, "openwrt", "seed.config")), "CONFIG_A=y\n")
+        self.assertEqual(read(os.path.join(cfg, "openwrt", "diy-part2.sh")), "echo base2\n")
+        self.assertTrue(os.path.isfile(os.path.join(cfg, "image-files", "etc", "banner")))
+        self.assertTrue(os.path.isfile(os.path.join(cfg, "kernel", "external", "README.md")))
+
+    def test_invalid_mode_is_an_error(self):
+        self.make_repo({"profile.env": "MODE=merge\n", "openwrt/packages.txt": "x\n"})
+        proc, _ = self.fetch("https://github.com/me/prof")
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("MODE", proc.stderr)
+
+
+class SnapshotTest(GitCase):
+    def test_force_push_after_the_snapshot_changes_nothing(self):
+        repo = self.make_repo({"openwrt/packages.txt": "from-first-commit\n"})
+        proc, archive = self.fetch("https://github.com/me/prof")
+        self.assertEqual(proc.returncode, 0)
+        # the owner force-pushes while the build is running
+        self.git(repo, "checkout", "-q", "--orphan", "rewritten")
+        self.commit(repo, {"openwrt/packages.txt": "from-rewritten-history\n"})
+        self.git(repo, "branch", "-q", "-M", "main")
+        ws1, ws2 = self.workspace("ws1"), self.workspace("ws2")  # two "jobs", each with a fresh checkout
+        self.assertEqual(self.apply(archive, ws1).returncode, 0)
+        self.assertEqual(self.apply(archive, ws2).returncode, 0)
+        for ws in (ws1, ws2):  # every job sees the same bytes, none contacts the repository
+            text = read(os.path.join(ws, "config", "openwrt", "packages.txt"))
+            self.assertIn("from-first-commit", text)
+            self.assertNotIn("rewritten", text)
+
+    def test_apply_needs_no_network_or_git(self):
+        self.make_repo({"openwrt/packages.txt": "x\n"})
+        _, archive = self.fetch("https://github.com/me/prof")
+        env = dict(self.env, PATH="/nonexistent")  # no git on PATH
+        proc = subprocess.run([sys.executable, os.path.join(SCRIPTS, "config_profile.py"), "apply", "--archive", archive,
+                               "--workspace", self.workspace()], capture_output=True, text=True, env=env)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+
+
+class SourceSelectionTest(GitCase):
+    def test_ref_and_subdir(self):
+        repo = self.make_repo({"openwrt/packages.txt": "main-pkg\n"})
+        self.git(repo, "checkout", "-q", "-b", "dev")
+        self.commit(repo, {"openwrt/packages.txt": "dev-pkg\n", "profiles/a/openwrt/packages.txt": "sub-dev\n"})
+        self.git(repo, "tag", "v1")
+        self.git(repo, "checkout", "-q", "main")
+        for url, expect in (("https://github.com/me/prof", "main-pkg"),
+                            ("https://github.com/me/prof@dev", "dev-pkg"),
+                            ("https://github.com/me/prof@v1", "dev-pkg"),
+                            ("https://github.com/me/prof@dev:profiles/a", "sub-dev")):
+            ws, _ = self.run_ok(url)
+            self.assertIn(expect, read(os.path.join(ws, "config", "openwrt", "packages.txt")), url)
+
+    def test_unknown_ref_and_missing_subdir_are_clear_errors(self):
+        self.make_repo({"openwrt/packages.txt": "x\n"})
+        proc, _ = self.fetch("https://github.com/me/prof@nope")
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("gagal clone", proc.stderr)
+        proc, _ = self.fetch("https://github.com/me/prof:missing")
+        self.assertIn("subdir", proc.stderr)
+        proc, _ = self.fetch("https://github.com/me/absent")
+        self.assertNotEqual(proc.returncode, 0)
+
+
+class ContentChecksTest(GitCase):
+    def test_nothing_recognised_is_an_error_and_typos_are_warned(self):
+        self.make_repo({"README.md": "hi\n", "openwrt/package.txt": "typo\n"})
+        proc, _ = self.fetch("https://github.com/me/prof")
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("tidak ada isi profil", proc.stderr)
+        self.assertIn("openwrt/package.txt", proc.stdout)  # warned about the misspelt name
+
+    def test_symlinked_entry_points_are_rejected(self):
+        repo = self.make_repo({"openwrt/packages.txt": "x\n", "secret.txt": "s\n"})
+        os.symlink("../secret.txt", os.path.join(repo, "openwrt", "seed.config"))
+        self.git(repo, "add", "-A")
+        self.git(repo, "commit", "-q", "-m", "link")
+        proc, _ = self.fetch("https://github.com/me/prof")
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("seed.config", proc.stderr)
+
+    def test_symlinks_inside_overlays_are_preserved_not_followed(self):
+        repo = self.make_repo({"openwrt/files/etc/real": "r\n"})
+        os.symlink("/tmp/localtime", os.path.join(repo, "openwrt", "files", "etc", "localtime"))
+        os.symlink("/etc/passwd", os.path.join(repo, "openwrt", "files", "etc", "leak"))
+        self.git(repo, "add", "-A")
+        self.git(repo, "commit", "-q", "-m", "links")
+        ws, _ = self.run_ok("https://github.com/me/prof")
+        etc = os.path.join(ws, "config", "openwrt", "files", "etc")
+        self.assertTrue(os.path.islink(os.path.join(etc, "localtime")))
+        self.assertEqual(os.readlink(os.path.join(etc, "leak")), "/etc/passwd")  # a link, not the runner's file
+
+    def test_crlf_and_bom_are_normalised(self):
+        self.make_repo({"openwrt/packages.txt": "\ufefffoo\r\nbar\r\n", "openwrt/diy-part2.sh": "echo x\r\n",
+                        "openwrt/files/etc/uci-defaults/10-win": "# a\r\n"})
+        ws, _ = self.run_ok("https://github.com/me/prof")
+        cfg = os.path.join(ws, "config", "openwrt")
+        with open(os.path.join(cfg, "packages.txt"), "rb") as fh:
+            self.assertNotIn(b"\r", fh.read())
+        self.assertNotIn("\ufeff", read(os.path.join(cfg, "packages.txt")))
+        with open(os.path.join(cfg, "diy-part2.extra.sh"), "rb") as fh:
+            self.assertEqual(fh.read(), b"echo x\n")
+        with open(os.path.join(cfg, "files", "etc", "uci-defaults", "10-win"), "rb") as fh:
+            self.assertEqual(fh.read(), b"# a\n")
+
+    @unittest.skipUnless(shutil.which("bash"), "bash required")
+    def test_syntax_error_in_a_diy_script_fails_fast(self):
+        self.make_repo({"openwrt/diy-part1.sh": "if then fi (\n"})
+        proc, _ = self.fetch("https://github.com/me/prof")
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("diy-part1.sh", proc.stderr)
+
+    def test_kernel_folder_is_reported_as_ignored_outside_compile_mode(self):
+        self.make_repo({"kernel/modules.txt": "m|https://example.com/m.git\n", "openwrt/packages.txt": "x\n"})
+        _, proc = self.run_ok("https://github.com/me/prof", kernel_mode="ophub")
+        self.assertIn("kernel_mode=ophub", proc.stdout)
+
+    def test_a_folder_in_the_base_repo_cannot_be_overwritten_by_a_profile_file(self):
+        self.make_repo({"openwrt/files/etc/keep.conf/x": "now a directory in the profile\n"})
+        proc, archive = self.fetch("https://github.com/me/prof")
+        self.assertEqual(proc.returncode, 0)
+        ws = self.workspace()  # keep.conf is a FILE here, a directory in the profile: the profile wins cleanly
+        self.assertEqual(self.apply(archive, ws).returncode, 0)
+        self.assertTrue(os.path.isfile(os.path.join(ws, "config", "openwrt", "files", "etc", "keep.conf", "x")))
+
+
+class FingerprintTest(GitCase):
+    def fingerprint(self, ws):
+        shutil.copytree(SCRIPTS, os.path.join(ws, "scripts"), dirs_exist_ok=True)
+        env = dict(os.environ, OWRT_REF="v25.12.6", OWRT_SHA="abc", REPO_SLUG="me/repo", KERNEL_MODE="compile")
+        proc = script("rootfs_cache.py", "fingerprint", "--workspace", ws, "--offline", env=env)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        return re.search(r"rootfs fingerprint: (\w+)", proc.stdout).group(1), proc.stdout
+
+    def test_extra_diy_scripts_change_the_fingerprint(self):
+        base = self.workspace()
+        fp0, _ = self.fingerprint(base)
+        self.make_repo({"openwrt/diy-part2.sh": "echo profile2\n"})
+        with_profile, _ = self.run_ok("https://github.com/me/prof")
+        fp1, out = self.fingerprint(with_profile)
+        self.assertNotEqual(fp0, fp1)
+        self.assertIn("diy2_extra", out)
+        self.assertNotIn("diy1_extra", out)
+        edited = self.commit(os.path.join(self.hub, "me", "prof"), {"openwrt/diy-part2.sh": "echo changed\n"})
+        self.assertTrue(edited)
+        with_edit, _ = self.run_ok("https://github.com/me/prof")
+        self.assertNotEqual(fp1, self.fingerprint(with_edit)[0])
+
+    def test_profile_changes_outside_the_rootfs_do_not_change_it(self):
+        repo = self.make_repo({"openwrt/packages.txt": "x\n", "kernel/modules.txt": "m|https://e.com/m.git\n"})
+        first, _ = self.run_ok("https://github.com/me/prof")
+        fp1 = self.fingerprint(first)[0]
+        self.commit(repo, {"kernel/modules.txt": "m|https://e.com/other.git\n", "image-files/etc/x": "1\n"})
+        second, _ = self.run_ok("https://github.com/me/prof")
+        self.assertEqual(fp1, self.fingerprint(second)[0])
+
+    def test_dangling_and_directory_symlinks_do_not_crash_the_fingerprint(self):
+        ws = self.workspace()
+        etc = os.path.join(ws, "config", "openwrt", "files", "etc")
+        os.symlink("/tmp/does-not-exist-on-the-runner", os.path.join(etc, "localtime"))
+        os.symlink("real-dir", os.path.join(etc, "linkdir"))
+        fp1, _ = self.fingerprint(ws)
+        os.unlink(os.path.join(etc, "localtime"))
+        os.symlink("/tmp/another-target", os.path.join(etc, "localtime"))
+        self.assertNotEqual(fp1, self.fingerprint(ws)[0])  # the link target is part of the content
+
+
+class CheckInputsTest(unittest.TestCase):
+    def run_check(self, kind="image", **inputs):
+        tmp = tempfile.mkdtemp(prefix="check-")
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        env = {k: v for k, v in os.environ.items() if not k.startswith("IN_")}
+        env.update(GITHUB_OUTPUT=os.path.join(tmp, "out"), GITHUB_STEP_SUMMARY=os.path.join(tmp, "sum"),
+                   GITHUB_REPOSITORY="me/repo", SERIES_BRANCH="openwrt-25.12", ALL_KERNEL_VERSIONS="6.12.y 6.18.y")
+        env.update({"IN_" + k.upper(): v for k, v in inputs.items()})
+        proc = script("check_inputs.py", kind, env=env)
+        outputs = {}
+        self.summary = read(env["GITHUB_STEP_SUMMARY"]) if os.path.exists(env["GITHUB_STEP_SUMMARY"]) else ""
+        if os.path.exists(env["GITHUB_OUTPUT"]):
+            for line in read(env["GITHUB_OUTPUT"]).splitlines():
+                key, _, value = line.partition("=")
+                outputs[key] = value
+        return proc, outputs
+
+    BASE = dict(kernel_mode="ophub", openwrt_kernel="6.12.y", openwrt_board="s905x3")
+
+    def test_one_signature_names_kernel_and_image(self):
+        for raw, sign, builder in (("", "-custom", "custom"), ("nama", "-nama", "nama"),
+                                   ("-nama", "-nama", "nama"), ("my name", "-my-name", "my-name"),
+                                   ("rel_1.2", "-rel_1.2", "rel_1.2")):
+            proc, out = self.run_check(signature=raw, **self.BASE)
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            self.assertEqual((out["kernel_sign"], out["builder"]), (sign, builder), raw)
+
+    def test_signature_is_not_a_compile_only_option(self):
+        proc, _ = self.run_check(signature="mine", **self.BASE)  # kernel_mode=ophub: used for the image banner only
+        self.assertEqual(proc.returncode, 0, proc.stdout)
+
+    def test_bad_signatures(self):
+        for raw in ("a/b", "x" * 41, "na$me", ".hidden", "_x"):
+            proc, _ = self.run_check(signature=raw, **self.BASE)
+            self.assertEqual(proc.returncode, 1, raw)
+            self.assertIn("signature", proc.stdout)
+
+    def test_kernel_workflow_uses_the_same_signature(self):
+        proc, out = self.run_check("kernel", signature="nama", kernel_version="6.12.y")
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertEqual(out["sign"], "-nama")
+
+    def test_config_profile_format(self):
+        proc, _ = self.run_check(config_profile="https://github.com/me/prof@v1:sub", signature="x", **self.BASE)
+        self.assertEqual(proc.returncode, 0, proc.stdout)
+        self.assertIn("config_profile", self.summary)
+        proc, _ = self.run_check(config_profile="github.com/me/prof", signature="x", **self.BASE)
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn("config_profile", proc.stdout)
+        proc, _ = self.run_check("kernel", config_profile="https://example.com/x", kernel_version="6.12.y")
+        self.assertEqual(proc.returncode, 1)
+
+    def test_openwrt_size_matches_what_remake_accepts(self):
+        for size, ok in (("", True), ("1024", True), ("2048", True), ("512/2048", True), ("256/1024", True),
+                         ("512", False), ("1023", False), ("128/2048", False), ("512/512", False), ("abc", False),
+                         ("512/", False)):
+            proc, _ = self.run_check(openwrt_size=size, signature="x", **self.BASE)
+            self.assertEqual(proc.returncode == 0, ok, size)
+
+
+class DashArgumentTest(unittest.TestCase):
+    """A bare value such as `-ppp` (the documented way to REMOVE something) used to crash argparse."""
+
+    def test_extra_packages_and_config_starting_with_a_dash(self):
+        tmp = tempfile.mkdtemp(prefix="dash-")
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        write(os.path.join(tmp, "seed"), "CONFIG_X=y\n")
+        out = os.path.join(tmp, "out")
+        proc = script("openwrt_config.py", "compose", "--seed", os.path.join(tmp, "seed"),
+                      "--extra-packages=-ppp", "--extra-config=-CONFIG_X", "--out", out)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        text = read(out)
+        self.assertIn("# CONFIG_PACKAGE_ppp is not set", text)
+        self.assertIn("# CONFIG_X is not set", text)
+
+    def test_kernel_config_spec_starting_with_a_dash(self):
+        tmp = tempfile.mkdtemp(prefix="dash-")
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        write(os.path.join(tmp, "src", "config-6.12"), "CONFIG_BAR=y\n")
+        proc = script("kernel_config.py", "apply", "--src", os.path.join(tmp, "src"), "--dst", os.path.join(tmp, "dst"),
+                      "--spec=-CONFIG_BAR")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+
+    def test_no_call_passes_a_user_value_as_a_separate_argument(self):
+        pattern = re.compile(r"--(spec|extra-packages|extra-config|custom|kernels|mode)\s+\"")
+        offenders = []
+        for folder in ("scripts", os.path.join(".github", "workflows"), os.path.join(".github", "actions")):
+            for root, _dirs, files in os.walk(os.path.join(ROOT, folder)):
+                for name in files:
+                    path = os.path.join(root, name)
+                    if name.endswith((".sh", ".yml", ".py")) and pattern.search(read(path)):
+                        offenders.append(os.path.relpath(path, ROOT))
+        self.assertEqual(offenders, [], "use --option=\"${VALUE}\" so a value starting with '-' is not read as an option")
+
+
+class SourcesOverrideTest(unittest.TestCase):
+    def test_a_later_feed_line_replaces_an_earlier_one(self):
+        tmp = tempfile.mkdtemp(prefix="sources-")
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        write(os.path.join(tmp, "owrt", "feeds.conf.default"), "src-git packages https://example.com/packages.git\n")
+        write(os.path.join(tmp, "sources.txt"), "feed amnezia https://example.com/old.git\n")
+        proc = script("openwrt_config.py", "sources", "--owrt", os.path.join(tmp, "owrt"),
+                      "--file", os.path.join(tmp, "sources.txt"),
+                      "--spec=feed amnezia https://example.com/new.git main; feed other https://example.com/o.git")
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        feeds = read(os.path.join(tmp, "owrt", "feeds.conf.default"))
+        self.assertIn("src-git amnezia https://example.com/new.git;main", feeds)
+        self.assertNotIn("old.git", feeds)
+        self.assertEqual(feeds.count("src-git amnezia"), 1)
+        self.assertIn("src-git other", feeds)
+
+
+class RunSummaryTest(unittest.TestCase):
+    def run_summary(self, kind, **env):
+        tmp = tempfile.mkdtemp(prefix="summary-")
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        full = {k: v for k, v in os.environ.items() if not k.startswith(("IN_", "PLAN_", "PROFILE_"))}
+        full.update(GITHUB_STEP_SUMMARY=os.path.join(tmp, "sum.md"))
+        full.update(env)
+        proc = script("run_summary.py", kind, env=full)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        return read(os.path.join(tmp, "sum.md")), proc.stdout
+
+    def test_image_summary_lists_only_what_was_filled_in(self):
+        text, notice = self.run_summary(
+            "image", IN_OPENWRT_RELEASE="latest-stable", IN_OPENWRT_BOARD="s905x3", IN_KERNEL_MODE="compile",
+            IN_OPENWRT_KERNEL="6.12.y", IN_KERNEL_USAGE="stable", IN_SIGNATURE="nama", PLAN_SIGNATURE="nama",
+            PLAN_REF="v25.12.6", PLAN_SHA="0123456789abcdef", PLAN_FP="aaaabbbbccccdddd", PLAN_CACHED="true",
+            PLAN_BOARDS="1", IN_EXTRA_PACKAGES="luci-app-x -ppp pkg:m", IN_KERNEL_MODULES_EXTRA="m|https://e.com/m.git",
+            IN_CONFIG_PROFILE="https://github.com/me/prof", PROFILE_MODE="append", PROFILE_COMMIT="f" * 40,
+            PROFILE_ITEMS="openwrt/packages.txt kernel/modules.txt")
+        for expected in ("aaaabbbbccccdddd", "dipakai ulang", "`-nama`", "**Paket ditambah:** `luci-app-x`",
+                         "**Paket dihapus:** `ppp`", "(:m)", "kernel_modules_extra", "https://github.com/me/prof",
+                         "MODE=append", "`kernel/modules.txt`", "Tidak diisi:", "`extra_config`"):
+            self.assertIn(expected, text)
+        self.assertNotIn("**extra_config**", text)  # empty inputs are summarised, not listed
+        self.assertIn("::notice", notice)
+        self.assertIn("rootfs aaaabbbbccccdddd", notice)
+
+    def test_nothing_filled_in(self):
+        text, _ = self.run_summary("image", IN_SIGNATURE="custom", IN_KERNEL_MODE="ophub", PLAN_REF="v25.12.6")
+        self.assertIn("tidak dipakai", text)  # no profile
+        self.assertNotIn("kernel_modules_extra", text)  # kernel customisation is irrelevant for kernel_mode=ophub
+
+    def test_check_only_banner_and_kernel_report(self):
+        text, notice = self.run_summary("kernel", IN_CHECK_ONLY="true", IN_KERNEL_VERSION="6.18.y", IN_SIGNATURE="-x",
+                                        IN_KERNEL_USAGE="stable", PLAN_SIGNATURE="-x")
+        self.assertIn("MODE CEK SAJA", text)
+        self.assertIn("`uname -r` berakhiran `-x`", text)
+        self.assertIn("kernel_stable", notice)
+
+
+class WorkflowShapeTest(unittest.TestCase):
+    def workflow(self, name):
+        return read(os.path.join(ROOT, ".github", "workflows", name))
+
+    def input_names(self, text):
+        block = text.split("  workflow_dispatch:\n    inputs:\n", 1)[1].split("\nenv:\n", 1)[0].split("\npermissions:\n", 1)[0]
+        return re.findall(r"^      ([a-z_]+):\n        description:", block, re.M)
+
+    def test_input_counts_and_the_new_inputs(self):
+        build = self.input_names(self.workflow("build-openwrt-image.yml"))
+        kernel = self.input_names(self.workflow("compile-kernel.yml"))
+        self.assertLessEqual(len(build), 25, "GitHub allows at most 25 workflow_dispatch inputs")
+        for names in (build, kernel):
+            self.assertEqual(names.count("config_profile"), 1)
+            self.assertEqual(names.count("signature"), 1)
+            self.assertNotIn("kernel_sign", names)
+        self.assertNotIn("builder_name", build)
+
+    def test_every_input_used_is_declared_and_every_declared_input_is_used(self):
+        for name in ("build-openwrt-image.yml", "compile-kernel.yml", "delete-older-releases-workflows.yml"):
+            text = self.workflow(name)
+            declared = set(self.input_names(text))
+            used = set(re.findall(r"\binputs\.(\w+)", text))
+            self.assertEqual(used - declared, set(), f"{name}: inputs used but not declared")
+            self.assertEqual(declared - used, set(), f"{name}: inputs declared but never used")
+
+    def test_every_job_output_that_is_referenced_exists(self):
+        for name in ("build-openwrt-image.yml", "compile-kernel.yml"):
+            text = self.workflow(name)
+            jobs = "\n" + text.split("\njobs:\n", 1)[1]
+            for job, output in sorted(set(re.findall(r"needs\.([\w-]+)\.outputs\.(\w+)", text))):
+                block = jobs.split(f"\n  {job}:\n", 1)[1]
+                block = re.split(r"\n  [\w-]+:\n", block, 1)[0]
+                outputs = block.split("    outputs:\n", 1)[1].split("    steps:\n", 1)[0]
+                self.assertRegex(outputs, rf"(?m)^      {output}: ", f"{name}: needs.{job}.outputs.{output}")
+
+    def test_descriptions_are_in_the_basic_group(self):
+        for name in ("build-openwrt-image.yml", "compile-kernel.yml"):
+            text = self.workflow(name)
+            for key in ("signature", "config_profile"):
+                self.assertRegex(text, rf'      {key}:\n        description: "\[DASAR\] ')
+
+    def test_run_names_are_set_and_differ_from_the_workflow_names(self):
+        for name in ("build-openwrt-image.yml", "compile-kernel.yml"):
+            text = self.workflow(name)
+            self.assertRegex(text, r"(?m)^run-name: ")
+            self.assertIn("inputs.signature", text.split("run-name:", 1)[1].splitlines()[0])
+
+    def test_release_uploads_never_reset_the_release_metadata(self):
+        for name in os.listdir(os.path.join(ROOT, ".github", "workflows")):
+            self.assertNotRegex(self.workflow(name), r"allow_updates:\s*true", name)
+
+    def test_profile_snapshot_lifecycle(self):
+        build, kernel = self.workflow("build-openwrt-image.yml"), self.workflow("compile-kernel.yml")
+        for text in (build, kernel):
+            self.assertIn("name: config-profile", text)
+            self.assertIn("retention-days: 1", text)
+            self.assertEqual(text.count("config_profile.py fetch"), 1)  # cloned exactly once per run
+        # build: applied before the fingerprint, cleaned up inside the existing finalize job
+        self.assertLess(build.index("Apply config profile"), build.index("Rootfs fingerprint"))
+        self.assertNotRegex(build, r"(?m)^  cleanup:")
+        finalize = build.split("\n  finalize:\n", 1)[1]
+        self.assertIn("inputs.config_profile != '' && needs.package.result == 'success'", finalize)
+        # kernel: small closing job
+        cleanup = kernel.split("\n  cleanup:\n", 1)[1]
+        self.assertIn("needs.build.result == 'success'", cleanup)
+        for job in ("check-kernel", "kernel", "rootfs", "package"):
+            body = build.split(f"\n  {job}:\n", 1)[1].split("\n  #-----", 1)[0]
+            self.assertIn("apply-profile", body, job)
+        for job in ("check", "build"):
+            body = kernel.split(f"\n  {job}:\n", 1)[1].split("\n  build:\n" if job == "check" else "\n  cleanup:\n", 1)[0]
+            self.assertIn("apply-profile", body, job)
+
+    def test_rootfs_job_does_not_hand_the_token_to_profile_scripts(self):
+        build = self.workflow("build-openwrt-image.yml")
+        body = build.split("\n  rootfs:\n", 1)[1].split("\n  #-----", 1)[0]
+        job_env = body.split("    steps:\n", 1)[0]
+        code = "\n".join(line for line in job_env.splitlines() if not line.lstrip().startswith("#"))
+        self.assertNotIn("GH_TOKEN", code)
+        self.assertIn("persist-credentials: false", body)
+
+    def test_cleanup_workflow_protects_the_caches(self):
+        text = self.workflow("delete-older-releases-workflows.yml")
+        self.assertIn("uses: ophub/delete-releases-workflows@main", text)
+        self.assertIn('default: "rootfs_cache/kernel_"', text)
+        self.assertIn("'rootfs_cache/kernel_'", text)  # the scheduled run has no inputs
+        for real_input in re.findall(r"^          ([a-z_]+): ", text.split("with:\n", 1)[1], re.M):
+            self.assertIn(real_input, ("gh_token", "delete_releases", "releases_keep_latest", "releases_keep_keyword",
+                                       "delete_tags", "delete_workflows", "workflows_keep_day", "workflows_keep_keyword"))
 
 
 if __name__ == "__main__":

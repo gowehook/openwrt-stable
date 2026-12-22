@@ -7,7 +7,8 @@ fingerprint, the 3-5 hour OpenWrt build is skipped and the stored rootfs is used
 
 What is in the fingerprint (change any of it => rebuild):
   * OpenWrt ref + the exact commit it points to
-  * config/openwrt/{seed.config,packages.txt,sources.txt,diy-part1.sh,diy-part2.sh} and files/**
+  * config/openwrt/{seed.config,packages.txt,sources.txt,diy-part1.sh,diy-part2.sh} and files/**,
+    after the config_profile was applied (including diy-part1.extra.sh / diy-part2.extra.sh)
   * workflow inputs: extra_packages, extra_sources, extra_config, uci_defaults_inline, openwrt_ip
   * what is baked into the image: repository slug, whether kernel_mode=ophub, OPHUB constants
   * HEAD commit of luci-app-amlogic and of every third-party feed/package source
@@ -48,11 +49,15 @@ def tree_hash(root):
     items = []
     for dirpath, dirs, files in os.walk(root):
         dirs.sort()
-        for f in sorted(files):
+        links = [d for d in dirs if os.path.islink(os.path.join(dirpath, d))]
+        for f in sorted(files + links):
             if f.endswith(".sample") or f.startswith("README") or f == ".gitkeep":
                 continue
             full = os.path.join(dirpath, f)
             rel = os.path.relpath(full, root).replace(os.sep, "/")
+            if os.path.islink(full):  # hash the target: it may only exist on the device
+                items.append(f"{rel}:link:{sha(os.readlink(full))}")
+                continue
             mode = os.stat(full).st_mode & 0o111
             items.append(f"{rel}:{mode}:{sha(read(full))}")
     return sha("\n".join(items))
@@ -114,6 +119,10 @@ def cmd_fingerprint(args):
         "logic": sha(read(os.path.join(ws, "scripts", "openwrt-build.sh")) +
                      read(os.path.join(ws, "scripts", "openwrt_config.py"))),
     }
+    for n in (1, 2):  # only present with a config_profile
+        extra = os.path.join(cfg, f"diy-part{n}.extra.sh")
+        if os.path.isfile(extra):
+            parts[f"diy{n}_extra"] = sha(read(extra))
     luci_url, luci_branch = up.get("LUCI_AMLOGIC_URL", ""), up.get("LUCI_AMLOGIC_BRANCH", "main")
     parts["luci_app_amlogic"] = ls_remote_sha(luci_url, luci_branch, args.offline) if luci_url else "none"
     srcs = parse_sources(read(os.path.join(cfg, "sources.txt")).decode("utf-8", "replace"),

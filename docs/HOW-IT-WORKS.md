@@ -9,14 +9,31 @@ prepare ──► check-kernel   (hanya check_only + compile)
         └─► package        (matrix per kelompok board) ──► finalize
 ```
 
-- **prepare**: resolusi versi OpenWrt (+ commit-nya), validasi input, pemilihan board, pencatatan commit OPHUB,
-  sidik jari rootfs + pencarian cache, ringkasan rencana, pembuatan Release (kecuali `check_only`).
+- **prepare**: resolusi versi OpenWrt (+ commit-nya), validasi input, snapshot `config_profile` (bila diisi),
+  pemilihan board, pencatatan commit OPHUB, sidik jari rootfs + pencarian cache, deskripsi run, pembuatan Release
+  (kecuali `check_only`).
 - **kernel**: kernel OPHUB dikompilasi, lalu kustomisasi (modul eksternal, penghapusan modul, repack).
 - **rootfs**: OpenWrt stable dikompilasi dari source memakai `.config` minimal (`seed.config` + `packages.txt`).
 - **package**: rantai OPHUB (`remake`) membungkus rootfs + kernel menjadi image `*.img.gz` per board.
 
 Workflow **Compile kernel (custom)** memakai tahap *kernel* yang sama (composite action `kernel-build`) tanpa rootfs
-dan image.
+dan image: `setup` -> `check` | `build` -> `cleanup`.
+
+## Config profile
+
+`config_profile` (repo Git eksternal, lihat `CONFIG-PROFILE.md`) di-clone **satu kali** di job awal dan dibagikan ke
+job lain sebagai artifact `config-profile` (retensi 1 hari), sehingga commit/force-push ke repo profil di tengah build
+tidak berpengaruh. Artifact dihapus langsung saat build sukses (step di `finalize`; job `cleanup` di *Compile kernel*);
+bila gagal tersisa maksimal 1 hari untuk **Re-run failed jobs**. Pada `prepare` profil diterapkan sebelum sidik jari
+rootfs dihitung. `diy-part*.extra.sh` dari profil dijalankan oleh `scripts/openwrt-build.sh` setelah skrip bawaannya.
+
+## Pembersihan berkala
+
+Workflow `delete-older-releases-workflows.yml` (`ophub/delete-releases-workflows`) menghapus Release/Tag lama dan
+riwayat workflow runs lama (*Build OpenWrt*, *Compile kernel*, *CI*). Release yang tag-nya memuat `rootfs_cache`
+atau `kernel_` **tidak pernah dihapus**. Berjalan tiap Minggu 03:00 UTC dan bisa dijalankan manual; hapus blok
+`schedule:` bila hanya ingin manual. Release lain (image bulanan dan Release manual) dihitung "terbaru" dan yang lebih
+lama dari batas `releases_keep_latest` (bawaan 5) dihapus; lindungi Release manual dengan memberi tag yang memuat keyword.
 
 ## Tiga cara mendapatkan kernel (`kernel_mode`)
 
@@ -49,12 +66,15 @@ rootfs OpenWrt + kernel ──► remake OPHUB: hapus /lib/modules/*, ekstrak mo
 ## Pakai ulang rootfs
 
 Rootfs punya **sidik jari** dari semua yang memengaruhinya: commit OpenWrt, `seed.config`, `packages.txt`,
-`sources.txt`, `diy-part*.sh`, `config/openwrt/files/**`, input `extra_*`/`uci_defaults_inline`/`openwrt_ip`,
-commit `luci-app-amlogic` dan tiap sumber pihak ketiga, serta logika build repo ini. Sidik jari sama = rootfs
+`sources.txt`, `diy-part*.sh` (termasuk `*.extra.sh` dari profil), `config/openwrt/files/**` (isi, izin eksekusi, dan
+target symlink), input `extra_*`/`uci_defaults_inline`/`openwrt_ip`, commit `luci-app-amlogic` dan tiap sumber pihak
+ketiga, serta logika build repo ini. Semuanya dihitung **setelah** `config_profile` diterapkan. Commit OpenWrt yang
+dihitung juga yang dibangun: bila branch bergeser antara `prepare` dan `rootfs`, job `rootfs` kembali ke commit itu. Sidik jari sama = rootfs
 lama dipakai (hemat 3-5 jam); beda = dibangun ulang otomatis.
 
-- **Tidak** memengaruhi sidik jari (jadi tidak memicu rebuild): `openwrt_board`, `openwrt_kernel`, `kernel_sign`,
-  modul kernel, `config/kernel/**`, `config/image-files/**`, `builder_name`, `openwrt_size`.
+- **Tidak** memengaruhi sidik jari (jadi tidak memicu rebuild): `openwrt_board`, `openwrt_kernel`, `signature`,
+  modul kernel, `config/kernel/**`, `config/image-files/**`, `openwrt_size` (termasuk bagian `kernel/` dan
+  `image-files/` dari profil).
 - Tidak terdeteksi: feed resmi OpenWrt yang berubah sementara ref/commit tetap sama -> pakai `rootfs_reuse=rebuild`.
 - Mengganti `kernel_mode` ke/dari `ophub` memicu rebuild (alamat repo kernel ikut tertanam di image).
 
@@ -71,6 +91,7 @@ Compile kernel dan rootfs masing-masing bisa memakan 2-3 jam. Karena kegagalan s
 | **Audit `kmod-*` rootfs** | saat `defconfig` (juga pada `check_only`): peringatan untuk `kmod-*` pihak ketiga yang diminta eksplisit tetapi tidak dibutuhkan paket lain |
 | **Ringkasan kegagalan** | *Job summary* berisi tabel modul, saran, dan 25 baris log (kernel); paket gagal + error compiler pertama (rootfs) |
 | **Artifact log** | log build modul yang gagal diunggah sebagai `ext-module-logs-<seri>` (retensi 7 hari) |
+| **Retry `make -j1`** | bila build paralel gagal karena race, ulangan `make -j1 V=s` yang **berhasil** kini dianggap sukses (rootfs tidak dibuang) |
 
 Catatan:
 
@@ -82,8 +103,8 @@ Catatan:
 ### Mengulang hanya yang gagal
 
 - **Re-run failed jobs** (halaman run): job yang sudah sukses, mis. kernel, tidak dikompilasi ulang; artifact-nya
-  (retensi 3 hari pada workflow image, 7 hari pada *Compile kernel*) dipakai job yang diulang. Cocok bila kegagalannya
-  sementara (jaringan, runner).
+  (retensi 3 hari pada workflow image, 7 hari pada *Compile kernel*) dipakai job yang diulang; artifact
+  `config-profile` (1 hari) juga. Cocok bila kegagalannya sementara (jaringan, runner).
 - Re-run memakai **commit yang sama**. Setelah Anda memperbaiki file di repo (mis. `modules.txt`), jalankan workflow
   baru lewat **Run workflow**: ccache run sebelumnya tetap dipulihkan lewat `restore-keys`, jadi compile ulang tetap cepat.
 

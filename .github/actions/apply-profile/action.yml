@@ -1,0 +1,33 @@
+name: Apply config profile
+description: >-
+  Download the config-profile artifact (the snapshot the first job took once from the external
+  profile repository) and apply it to the checked out workspace. The profile repository is not
+  contacted again, so pushes to it during a build have no effect.
+
+inputs:
+  kernel_mode:
+    description: "compile / release / ophub (only used to warn about an ignored kernel/ folder)"
+    default: "compile"
+
+runs:
+  using: composite
+  steps:
+    - name: Download config profile snapshot
+      uses: actions/download-artifact@v8
+      with:
+        name: config-profile
+        path: ${{ runner.temp }}/config-profile
+
+    - name: Apply config profile
+      shell: bash
+      env:
+        KERNEL_MODE: ${{ inputs.kernel_mode }}
+      run: |
+        python3 scripts/config_profile.py apply --archive "${RUNNER_TEMP}/config-profile/config-profile.tar.gz" \
+          --workspace "${GITHUB_WORKSPACE}" --kernel-mode "${KERNEL_MODE}"
+
+    - name: Snapshot missing
+      if: ${{ failure() }}
+      shell: bash
+      run: |
+        echo "::error::Snapshot config-profile tidak bisa diambil/diterapkan. Artifact hanya disimpan 1 hari; bila sudah kedaluwarsa gunakan 'Re-run all jobs'."

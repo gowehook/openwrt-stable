@@ -2,13 +2,23 @@
 # Compile kernel (custom)  - rantai build kernel OPHUB + kustomisasi
 #
 # Kategori input (lihat docs/INPUTS.md):
-#   [DASAR]  apa yang dibuat      [KUSTOM-KERNEL] signature, modul, patch, config
-#   [LANJUT] pengaturan lanjutan (biarkan default)
+#   [DASAR]  apa yang dibuat (termasuk signature & config_profile)
+#   [KUSTOM-KERNEL] modul, patch, config      [LANJUT] pengaturan lanjutan (biarkan default)
 #
+# Alur: setup -> (check | build) -> cleanup
 # Mode check_only berhenti sebelum compile dan hanya memvalidasi modul/patch/config.
+#
+# config_profile (opsional): 1 URL repo Git berisi kustomisasi (struktur sama dengan config/).
+# Job setup mengkloningnya SEKALI dan menyimpannya sebagai artifact "config-profile"
+# (retensi 1 hari); job check/build hanya mengunduhnya; job cleanup menghapusnya bila build sukses.
+# Panduan: docs/CONFIG-PROFILE.md
+#
 # Dibuat oleh tools/sync_ophub.py dari workflow OPHUB. Kustomisasi permanen: config/kernel/.
 #==============================================================================
 name: Compile kernel (custom)
+
+# Judul run: seri kernel, signature, tujuan Release (+profil bila config_profile diisi).
+run-name: "${{ inputs.check_only && '[CEK] ' || '' }}Kernel ${{ inputs.kernel_version }} · ${{ startsWith(inputs.signature, '-') && inputs.signature || format('-{0}', inputs.signature || 'custom') }} · kernel_${{ inputs.kernel_usage }}${{ !inputs.upload_release && ' · artifact saja' || '' }}${{ inputs.config_profile != '' && ' · +profil' || '' }}"
 
 on:
   workflow_dispatch:
@@ -44,12 +54,17 @@ on:
         required: false
         default: true
         type: boolean
-      #---------------------------------------------------------------- [KUSTOM-KERNEL]
-      kernel_sign:
-        description: "[KUSTOM-KERNEL] Nama/signature kernel, mis. -nama => uname -r 6.12.x-nama"
+      signature:
+        description: "[DASAR] Signature kernel TANPA awalan '-': uname -r jadi 6.12.x-<isi> (sama dengan input signature di workflow Build OpenWrt). Huruf/angka/. _ -, maks 40."
         required: false
-        default: "-custom"
+        default: "custom"
         type: string
+      config_profile:
+        description: "[DASAR] (Opsional) Profil konfigurasi eksternal: https://github.com/USER/REPO[@branch_or_tag][:subdir]. Hanya folder kernel/ yang berpengaruh. Panduan: docs/CONFIG-PROFILE.md"
+        required: false
+        default: ""
+        type: string
+      #---------------------------------------------------------------- [KUSTOM-KERNEL]
       kernel_modules_extra:
         description: "[KUSTOM-KERNEL] Modul eksternal 'nama|git-url|ref|subdir|make-args|autoload|patches|kernel' dipisah ';'. Panduan: docs/EXTERNAL-MODULES.md"
         required: false
@@ -149,6 +164,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v6
+        with:
+          persist-credentials: false
 
       - name: Validate inputs
         id: check
@@ -156,12 +173,61 @@ jobs:
           IN_CHECK_ONLY: ${{ inputs.check_only }}
           IN_KERNEL_VERSION: ${{ inputs.kernel_version }}
           IN_KERNEL_USAGE: ${{ inputs.kernel_usage }}
-          IN_KERNEL_SIGN: ${{ inputs.kernel_sign }}
+          IN_SIGNATURE: ${{ inputs.signature }}
+          IN_CONFIG_PROFILE: ${{ inputs.config_profile }}
           IN_KERNEL_MODULES_EXTRA: ${{ inputs.kernel_modules_extra }}
           IN_KERNEL_MODULES_REMOVE: ${{ inputs.kernel_modules_remove }}
           IN_KERNEL_PACKAGE: ${{ inputs.kernel_package }}
           ALL_KERNEL_VERSIONS: "6.1.y 6.6.y 6.12.y 6.18.y"
         run: python3 scripts/check_inputs.py kernel
+
+      # The profile repository is cloned exactly once, here. check/build download this snapshot.
+      - name: Snapshot config profile (clone once)
+        id: profile
+        if: ${{ inputs.config_profile != '' }}
+        env:
+          PROFILE_URL: ${{ inputs.config_profile }}
+        run: python3 scripts/config_profile.py fetch --url "${PROFILE_URL}" --out "${RUNNER_TEMP}/config-profile.tar.gz"
+
+      - name: Upload config profile snapshot (1 day)
+        if: ${{ inputs.config_profile != '' }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: config-profile
+          path: ${{ runner.temp }}/config-profile.tar.gz
+          retention-days: 1
+          overwrite: true
+          if-no-files-found: error
+
+      # Applied here too only to fail fast on a broken profile (conflicts, bad scripts).
+      - name: Validate config profile
+        if: ${{ inputs.config_profile != '' }}
+        run: |
+          python3 scripts/config_profile.py apply --archive "${RUNNER_TEMP}/config-profile.tar.gz" \
+            --workspace "${GITHUB_WORKSPACE}" --kernel-mode compile
+
+      - name: Run description (job summary + annotation)
+        env:
+          IN_CHECK_ONLY: ${{ inputs.check_only }}
+          IN_KERNEL_VERSION: ${{ inputs.kernel_version }}
+          IN_KERNEL_USAGE: ${{ inputs.kernel_usage }}
+          IN_UPLOAD_RELEASE: ${{ inputs.upload_release }}
+          IN_SIGNATURE: ${{ inputs.signature }}
+          IN_CONFIG_PROFILE: ${{ inputs.config_profile }}
+          IN_KERNEL_MODULES_EXTRA: ${{ inputs.kernel_modules_extra }}
+          IN_KERNEL_MODULES_REMOVE: ${{ inputs.kernel_modules_remove }}
+          IN_KERNEL_CONFIG_EXTRA: ${{ inputs.kernel_config_extra }}
+          IN_MODULE_FAILURE: ${{ inputs.module_failure }}
+          IN_KERNEL_SOURCE: ${{ inputs.kernel_source }}
+          IN_KERNEL_TOOLCHAIN: ${{ inputs.kernel_toolchain }}
+          IN_KERNEL_PACKAGE: ${{ inputs.kernel_package }}
+          IN_CONFIG_FLAVOR: ${{ inputs.config_flavor }}
+          IN_DOCKER_IMAGE: ${{ inputs.docker_image }}
+          PLAN_SIGNATURE: ${{ steps.check.outputs.sign }}
+          PROFILE_MODE: ${{ steps.profile.outputs.mode }}
+          PROFILE_COMMIT: ${{ steps.profile.outputs.commit }}
+          PROFILE_ITEMS: ${{ steps.profile.outputs.items }}
+        run: python3 scripts/run_summary.py kernel
 
       - name: Record OPHUB commits
         run: |
@@ -181,6 +247,10 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v6
+
+      - name: Apply config profile
+        if: ${{ inputs.config_profile != '' }}
+        uses: ./.github/actions/apply-profile
 
       - name: Check modules, patches and kernel config (no compile)
         env:
@@ -218,6 +288,10 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v6
 
+      - name: Apply config profile
+        if: ${{ inputs.config_profile != '' }}
+        uses: ./.github/actions/apply-profile
+
       - name: Prepare runner
         uses: ./.github/actions/prepare-runner
         with:
@@ -252,6 +326,7 @@ jobs:
             ${{ steps.kernel.outputs.output_path }}/*.ext-modules.txt
           retention-days: 7
           if-no-files-found: error
+          overwrite: true # "Re-run failed jobs" uploads the same name again
 
       - name: Prepare release
         if: ${{ inputs.upload_release }}
@@ -271,7 +346,7 @@ jobs:
         with:
           tag: kernel_${{ inputs.kernel_usage }}
           artifacts: ${{ steps.kernel.outputs.output_path }}/*.tar.gz
-          allow_updates: true
+          allow_updates: false # keep the release notes written in "Prepare release"
           remove_artifacts: false
           replaces_artifacts: true
           make_latest: false
@@ -287,7 +362,34 @@ jobs:
         run: |
           shopt -s nullglob
           files=()
-          for f in "${OUT}"/*.ext-modules.txt; do
-            [[ -s "${f}" ]] && files+=("${f}")
+          for tarball in "${OUT}"/*.tar.gz; do
+            version="$(basename "${tarball}" .tar.gz)"
+            [[ "${version}" == deb-* ]] && continue
+            if [[ -s "${OUT}/${version}.ext-modules.txt" ]]; then
+              files+=("${OUT}/${version}.ext-modules.txt")
+            else
+              # this build has no external modules: drop the manifest of an older build of the same version
+              gh release delete-asset "${TAG}" "${version}.ext-modules.txt" --yes >/dev/null 2>&1 || true
+            fi
           done
           [[ ${#files[@]} -gt 0 ]] && gh release upload "${TAG}" "${files[@]}" --clobber || true
+
+  # Build succeeded: delete the config-profile snapshot now instead of waiting for the 1-day retention.
+  # After a failure it stays, so "Re-run failed jobs" can still use it.
+  cleanup:
+    needs: build
+    if: ${{ inputs.config_profile != '' && needs.build.result == 'success' }}
+    runs-on: ubuntu-24.04
+    permissions:
+      actions: write # delete the config-profile artifact
+    steps:
+      - name: Delete the config-profile snapshot
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          ids="$(gh api "repos/${GH_REPO}/actions/runs/${GITHUB_RUN_ID}/artifacts?name=config-profile" --jq '.artifacts[].id')" || ids=""
+          for id in ${ids}; do
+            gh api -X DELETE "repos/${GH_REPO}/actions/artifacts/${id}" && echo "Deleted artifact config-profile (${id})"
+          done

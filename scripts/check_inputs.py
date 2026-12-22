@@ -15,9 +15,12 @@ import subprocess
 import sys
 import time
 
+from config_profile import parse_profile_url
+
 IP_RE = re.compile(r"^((25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(25[0-5]|2[0-4]\d|1?\d?\d)$")
 KERNEL_ITEM_RE = re.compile(r"^\d+\.\d+\.y$")
-SLUG_RE = re.compile(r"^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$")
+SIGNATURE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,39}$")  # uname -r is limited to 64 characters
+SIZE_RE = re.compile(r"^(?:(\d{3,5})/)?(\d{3,5})$")  # OPHUB remake -s: rootfs  or  boot/rootfs
 
 errors, warnings, used, ignored = [], [], [], []
 
@@ -38,15 +41,24 @@ def blank(value):
     return not value or not value.strip()
 
 
-def normalise_sign(raw):
-    sign = (raw or "").replace(" ", "-")
-    if not sign:
-        sign = "-custom"
-    if not sign.startswith("-"):
-        sign = "-" + sign
-    if not re.match(r"^-[A-Za-z0-9._-]+$", sign):
-        err("kernel_sign hanya boleh berisi huruf, angka, '.', '_' dan '-'.")
-    return sign
+def normalise_signature(raw):
+    """One name for both signatures: kernel gets '-<name>', the image banner gets '<name>'."""
+    name = (raw or "").strip().replace(" ", "-").lstrip("-") or "custom"
+    if not SIGNATURE_RE.match(name):
+        err("signature hanya boleh berisi huruf, angka, '.', '_', '-', diawali huruf/angka, maksimal 40 karakter.")
+    return name
+
+
+def check_profile():
+    url = inp("config_profile")
+    if not url:
+        return
+    try:
+        parse_profile_url(url)
+    except ValueError as exc:
+        err(f"config_profile: {exc}")
+        return
+    used.append(f"config_profile `{url}`")
 
 
 def gh_release_assets(repo, tag):
@@ -105,8 +117,8 @@ def check_image():
     check_only = inp("check_only", "false") == "true"
     kernels = inp("openwrt_kernel", "6.12.y_6.18.y")
     usage = inp("kernel_usage", "stable")
-    sign = normalise_sign(inp("kernel_sign"))
-    builder = inp("builder_name", "yourname").replace(" ", "-") or "yourname"
+    builder = normalise_signature(inp("signature"))
+    sign = "-" + builder
     repo = os.environ.get("GITHUB_REPOSITORY", "")
     series_branch = os.environ.get("SERIES_BRANCH", "openwrt")
     def_source = os.environ.get("DEFAULT_KERNEL_SOURCE", "")
@@ -117,8 +129,6 @@ def check_image():
 
     # --- compile-only inputs vs kernel_mode
     compile_only = []
-    if inp("kernel_sign") and sign != "-custom":
-        compile_only.append("kernel_sign")
     for name in ("kernel_config_extra", "kernel_modules_extra", "kernel_modules_remove"):
         if not blank(inp(name)):
             compile_only.append(name)
@@ -133,6 +143,7 @@ def check_image():
             err(f"kernel_mode={mode} memakai kernel yang sudah jadi, sehingga input berikut TIDAK berlaku: "
                 f"{', '.join(compile_only)}. Pilih kernel_mode=compile, atau kosongkan/kembalikan ke default.")
         ignored.append(f"opsi [KUSTOM-KERNEL] (kernel_mode={mode})")
+        used.append(f"signature `{builder}` hanya untuk banner image (kernel_mode={mode} memakai kernel jadi)")
         if inp("kernel_publish", "true") == "true" and mode == "release":
             ignored.append("kernel_publish (tidak ada kernel yang dibangun)")
     else:
@@ -152,10 +163,12 @@ def check_image():
     if not IP_RE.match(ip):
         err(f"openwrt_ip '{ip}' bukan alamat IPv4 yang valid.")
     size = inp("openwrt_size")
-    if size and not re.match(r"^\d{3,5}$", size):
-        err(f"openwrt_size '{size}' harus berupa angka MiB (mis. 1024).")
-    if not re.match(r"^[A-Za-z0-9._-]+$", builder):
-        err("builder_name hanya boleh berisi huruf, angka, '.', '_' dan '-'.")
+    if size:
+        match = SIZE_RE.match(size)
+        if not match or int(match.group(2)) < 1024 or (match.group(1) and int(match.group(1)) < 256):
+            err(f"openwrt_size '{size}' tidak valid: isi rootfs MiB (>= 1024, mis. 2048) "
+                f"atau boot/rootfs (boot >= 256, mis. 512/2048).")
+    check_profile()
     if blank(inp("openwrt_board", "all")):
         err("openwrt_board tidak boleh kosong (isi 'all' atau nama board).")
     items = [k for k in re.split(r"[_,\s]+", kernels) if k]
@@ -199,7 +212,8 @@ def check_image():
 # --------------------------------------------------------------------------- kernel workflow
 def check_kernel():
     version = inp("kernel_version", "6.18.y")
-    sign = normalise_sign(inp("kernel_sign"))
+    sign = "-" + normalise_signature(inp("signature"))
+    check_profile()
     package = inp("kernel_package", "all")
     all_versions = [v for v in os.environ.get("ALL_KERNEL_VERSIONS", "").split() if v]
     if version != "all" and not KERNEL_ITEM_RE.match(version):

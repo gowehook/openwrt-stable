@@ -278,7 +278,7 @@ usb-modeswitch
 | `error: implicit declaration`, `has no member named`, `too many arguments` | API kernel berubah; kode modul lebih lama dari kernel | Patch bersyarat, ref yang lebih baru, atau batasi kolom `kernel` (mis. `=6.12`) |
 | `[-Werror=...]`, `all warnings being treated as errors` | Peringatan compiler dijadikan error | `KCFLAGS=-Wno-error` di `make_args`. Bila Kbuild modul sendiri memuat `-Werror` (`ccflags-y`), flag itu datang setelah `KCFLAGS` dan menang: hapus lewat patch |
 | `modpost: ... undefined!` | Simbol kernel tidak tersedia (opsi kernel mati) | Aktifkan opsi lewat `kernel_config_extra` / `config.fragment` |
-| `vermagic '...' != kernel '...'` | Modul tidak dibangun terhadap kernel yang sama | Periksa `kernel_sign` dan jangan memakai `.ko` prebuilt |
+| `vermagic '...' != kernel '...'` | Modul tidak dibangun terhadap kernel yang sama | Periksa `signature` dan jangan memakai `.ko` prebuilt |
 | `ERROR: package/feeds/<feed>/kmod-xxx failed to build` (job rootfs) | `kmod-*` pihak ketiga dikompilasi untuk kernel OpenWrt stok (hasilnya dibuang) | Hapus `kmod-xxx` dari `packages.txt` bila tidak dibutuhkan paket lain (audit di log: `audit-kmod`); modul asli lewat `modules.txt` |
 | Job gagal setelah berjam-jam | Kegagalan di akhir (modul eksternal / paket rootfs) | Perbaiki lalu jalankan ulang: ccache disimpan walau gagal, jadi re-run jauh lebih cepat |
 
@@ -307,7 +307,7 @@ usb-modeswitch
 - `[ OK ] <modul>: N module(s) -> nama [kbuild]` = `.ko` terbentuk; mode `native` / `kbuild -> native fallback`
   menunjukkan jalur yang dipakai.
 - `== Ringkasan modul eksternal ==`: satu baris per modul (OK / GAGAL); tabel yang sama ada di *Job summary*.
-- `vermagic ... != kernel`: modul tidak dibangun terhadap kernel yang sama (periksa `kernel_sign`).
+- `vermagic ... != kernel`: modul tidak dibangun terhadap kernel yang sama (periksa `signature`).
 - Hasil akhir: `modules-<versi>.tar.gz` -> folder `kernel/extra/<modul>/` (syarat `remake` OPHUB agar
   `/lib/modules/<kname>/` tetap hanya memiliki 1 direktori tingkat atas `kernel/`, lalu seluruh `.ko` otomatis
   di-symlink oleh `remake`).

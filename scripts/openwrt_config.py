@@ -237,6 +237,12 @@ def cmd_sources(args):
     owrt = args.owrt
     text = (read_file(args.file) + "\n" + (args.spec or ""))
     entries = [e.strip() for e in re.split(r"[\n;]+", strip_comments(text)) if e.strip()]
+    # A later line with the same kind + name replaces the earlier one (config_profile and the
+    # extra_sources input are appended after config/openwrt/sources.txt).
+    latest = {}
+    for entry in entries:
+        latest[tuple(entry.split()[:2])] = entry
+    entries = list(latest.values())
     feeds_file = os.path.join(owrt, "feeds.conf.default")
     feeds_text = read_file(feeds_file)
     n_feed = n_pkg = 0

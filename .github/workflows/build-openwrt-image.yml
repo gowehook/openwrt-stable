@@ -9,9 +9,18 @@
 # Alur: prepare -> (check-kernel | kernel) + rootfs -> package -> finalize
 # Mode check_only berhenti sebelum compile dan hanya memvalidasi.
 #
+# config_profile (opsional): 1 URL repo Git berisi kustomisasi (struktur sama dengan config/).
+# Job prepare mengkloningnya SEKALI dan menyimpannya sebagai artifact "config-profile"
+# (retensi 1 hari); semua job lain hanya mengunduh artifact itu. Panduan: docs/CONFIG-PROFILE.md
+#
 # Dibuat oleh tools/sync_ophub.py dari workflow OPHUB. Kustomisasi permanen: folder config/.
 #==============================================================================
 name: Build OpenWrt stable system image
+
+# Judul run: versi OpenWrt, board, kernel, signature (+profil bila config_profile diisi).
+# run-name hanya bisa memakai github/inputs; sidik jari rootfs & nilai hasil hitung ada di
+# anotasi dan ringkasan run.
+run-name: "${{ inputs.check_only && '[CEK] ' || '' }}OpenWrt ${{ inputs.openwrt_release == 'custom' && inputs.openwrt_custom_ref || inputs.openwrt_release }} · ${{ inputs.openwrt_board }} · ${{ inputs.kernel_mode }} ${{ inputs.openwrt_kernel }} · ${{ startsWith(inputs.signature, '-') && inputs.signature || format('-{0}', inputs.signature || 'custom') }}${{ inputs.config_profile != '' && ' · +profil' || '' }}"
 
 on:
   workflow_dispatch:
@@ -43,6 +52,16 @@ on:
         description: "[DASAR] Board: all | amlogic | rockchip | allwinner | first50 | range0_30 | atau nama dipisah koma (s905x3,h68k). Daftar: docs/boards.txt"
         required: false
         default: "all"
+        type: string
+      signature:
+        description: "[DASAR] Signature kernel + image, TANPA awalan '-': kernel jadi uname -r 6.12.x-<isi>, banner image memakai <isi>. Huruf/angka/. _ -, maks 40."
+        required: false
+        default: "custom"
+        type: string
+      config_profile:
+        description: "[DASAR] (Opsional) Profil konfigurasi eksternal: https://github.com/USER/REPO[@branch_or_tag][:subdir]. Isi meniru folder config/. Panduan: docs/CONFIG-PROFILE.md"
+        required: false
+        default: ""
         type: string
       #---------------------------------------------------------------- [ROOTFS]
       extra_packages:
@@ -115,11 +134,6 @@ on:
           - "flippy"
           - "beta"
       #---------------------------------------------------------------- [KUSTOM-KERNEL] (hanya kernel_mode=compile)
-      kernel_sign:
-        description: "[KUSTOM-KERNEL] Nama/signature kernel, mis. -nama => uname -r 6.12.x-nama"
-        required: false
-        default: "-custom"
-        type: string
       kernel_modules_extra:
         description: "[KUSTOM-KERNEL] Modul eksternal 'nama|git-url|ref|subdir|make-args|autoload|patches|kernel' dipisah ';'. Panduan: docs/EXTERNAL-MODULES.md"
         required: false
@@ -149,13 +163,8 @@ on:
         default: true
         type: boolean
       #---------------------------------------------------------------- [IMAGE]
-      builder_name:
-        description: "[IMAGE] Nama pembuat pada banner image (huruf, angka, . _ -)."
-        required: false
-        default: "yourname"
-        type: string
       openwrt_size:
-        description: "[IMAGE] Ukuran rootfs dalam MiB (kosong = default OPHUB)."
+        description: "[IMAGE] Ukuran partisi dalam MiB: rootfs (>= 1024, mis. 2048) atau boot/rootfs (mis. 512/2048). Kosong = default OPHUB."
         required: false
         default: ""
         type: string
@@ -212,9 +221,14 @@ jobs:
       rootfs_fp: ${{ steps.fp.outputs.fp }}
       rootfs_cached: ${{ steps.lookup.outputs.cached }}
       ophub_commits: ${{ steps.commits.outputs.commits }}
+      profile_mode: ${{ steps.profile.outputs.mode }}
+      profile_commit: ${{ steps.profile.outputs.commit }}
+      profile_items: ${{ steps.profile.outputs.items }}
     steps:
       - name: Checkout
         uses: actions/checkout@v6
+        with:
+          persist-credentials: false
 
       - name: Checkout OPHUB board database
         uses: actions/checkout@v6
@@ -229,7 +243,7 @@ jobs:
         env:
           SELECTOR: ${{ inputs.openwrt_release }}
           CUSTOM_REF: ${{ inputs.openwrt_custom_ref }}
-        run: python3 scripts/resolve_openwrt_ref.py "${SELECTOR}" --custom "${CUSTOM_REF}"
+        run: python3 scripts/resolve_openwrt_ref.py "${SELECTOR}" --custom="${CUSTOM_REF}"
 
       - name: Validate inputs (conflicts, formats, kernel Release)
         id: names
@@ -243,13 +257,13 @@ jobs:
           IN_KERNEL_MODE: ${{ inputs.kernel_mode }}
           IN_OPENWRT_KERNEL: ${{ inputs.openwrt_kernel }}
           IN_KERNEL_USAGE: ${{ inputs.kernel_usage }}
-          IN_KERNEL_SIGN: ${{ inputs.kernel_sign }}
+          IN_SIGNATURE: ${{ inputs.signature }}
+          IN_CONFIG_PROFILE: ${{ inputs.config_profile }}
           IN_KERNEL_MODULES_EXTRA: ${{ inputs.kernel_modules_extra }}
           IN_KERNEL_MODULES_REMOVE: ${{ inputs.kernel_modules_remove }}
           IN_KERNEL_CONFIG_EXTRA: ${{ inputs.kernel_config_extra }}
           IN_MODULE_FAILURE: ${{ inputs.module_failure }}
           IN_KERNEL_PUBLISH: ${{ inputs.kernel_publish }}
-          IN_BUILDER_NAME: ${{ inputs.builder_name }}
           IN_OPENWRT_SIZE: ${{ inputs.openwrt_size }}
           IN_KERNEL_SOURCE: ${{ inputs.kernel_source }}
           IN_KERNEL_TOOLCHAIN: ${{ inputs.kernel_toolchain }}
@@ -257,6 +271,33 @@ jobs:
           DEFAULT_KERNEL_TOOLCHAIN: "gcc"
           SERIES_BRANCH: ${{ steps.ref.outputs.series_branch }}
         run: python3 scripts/check_inputs.py image
+
+      # The profile repository is cloned exactly once, here. Every other job downloads this snapshot.
+      - name: Snapshot config profile (clone once)
+        id: profile
+        if: ${{ inputs.config_profile != '' }}
+        env:
+          PROFILE_URL: ${{ inputs.config_profile }}
+        run: python3 scripts/config_profile.py fetch --url "${PROFILE_URL}" --out "${RUNNER_TEMP}/config-profile.tar.gz"
+
+      - name: Upload config profile snapshot (1 day)
+        if: ${{ inputs.config_profile != '' }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: config-profile
+          path: ${{ runner.temp }}/config-profile.tar.gz
+          retention-days: 1
+          overwrite: true
+          if-no-files-found: error
+
+      # Applied BEFORE the fingerprint below, so the rootfs_cache key covers the profile's content.
+      - name: Apply config profile
+        if: ${{ inputs.config_profile != '' }}
+        env:
+          KERNEL_MODE: ${{ inputs.kernel_mode }}
+        run: |
+          python3 scripts/config_profile.py apply --archive "${RUNNER_TEMP}/config-profile.tar.gz" \
+            --workspace "${GITHUB_WORKSPACE}" --kernel-mode "${KERNEL_MODE}"
 
       - name: Select boards
         id: boards
@@ -267,7 +308,7 @@ jobs:
         run: |
           python3 scripts/select_boards.py \
             --db .ophub-openwrt/make-openwrt/openwrt-files/common-files/etc/model_database.conf \
-            --spec "${SPEC}" --kernels "${KERNELS}" --mode "${MODE}" --auto true
+            --spec="${SPEC}" --kernels="${KERNELS}" --mode="${MODE}" --auto true
 
       - name: Record OPHUB commits
         id: commits
@@ -304,34 +345,37 @@ jobs:
             python3 scripts/rootfs_cache.py lookup --fp "${FP}"
           fi
 
-      - name: Build plan (job summary)
+      - name: Run description (job summary + annotation)
         env:
-          CHECK_ONLY: ${{ inputs.check_only }}
-          REF: ${{ steps.ref.outputs.ref }}
-          SHA: ${{ steps.ref.outputs.sha }}
-          FP: ${{ steps.fp.outputs.fp }}
-          CACHED: ${{ steps.lookup.outputs.cached }}
-          MODE: ${{ inputs.kernel_mode }}
-          KERNELS: ${{ inputs.openwrt_kernel }}
-          SIGN: ${{ steps.names.outputs.kernel_sign }}
-          BOARDS: ${{ steps.boards.outputs.board_count }}
-        run: |
-          {
-            echo "### Rencana build"
-            [[ "${CHECK_ONLY}" == "true" ]] && echo "> **MODE CEK SAJA** - tidak ada compile, upload, atau Release."
-            echo "- OpenWrt: \`${REF}\` (commit \`${SHA:0:12}\`)"
-            if [[ "${CACHED}" == "true" ]]; then
-              echo "- Rootfs: **dipakai ulang** dari Release \`rootfs_cache\` (sidik jari \`${FP}\`) - build rootfs dilewati"
-            else
-              echo "- Rootfs: **akan dibangun** (sidik jari \`${FP}\`)"
-            fi
-            if [[ "${MODE}" == "compile" ]]; then
-              echo "- Kernel: **dibangun** untuk \`${KERNELS}\`, signature \`${SIGN}\`"
-            else
-              echo "- Kernel: mode \`${MODE}\` (tidak dibangun), seri \`${KERNELS}\`"
-            fi
-            echo "- Board yang akan dibuat: **${BOARDS}**"
-          } >> "${GITHUB_STEP_SUMMARY}"
+          IN_CHECK_ONLY: ${{ inputs.check_only }}
+          IN_OPENWRT_RELEASE: ${{ inputs.openwrt_release }}
+          IN_OPENWRT_BOARD: ${{ inputs.openwrt_board }}
+          IN_OPENWRT_IP: ${{ inputs.openwrt_ip }}
+          IN_OPENWRT_SIZE: ${{ inputs.openwrt_size }}
+          IN_KERNEL_MODE: ${{ inputs.kernel_mode }}
+          IN_OPENWRT_KERNEL: ${{ inputs.openwrt_kernel }}
+          IN_KERNEL_USAGE: ${{ inputs.kernel_usage }}
+          IN_KERNEL_PUBLISH: ${{ inputs.kernel_publish }}
+          IN_MODULE_FAILURE: ${{ inputs.module_failure }}
+          IN_SIGNATURE: ${{ inputs.signature }}
+          IN_CONFIG_PROFILE: ${{ inputs.config_profile }}
+          IN_EXTRA_PACKAGES: ${{ inputs.extra_packages }}
+          IN_EXTRA_SOURCES: ${{ inputs.extra_sources }}
+          IN_EXTRA_CONFIG: ${{ inputs.extra_config }}
+          IN_UCI_DEFAULTS_INLINE: ${{ inputs.uci_defaults_inline }}
+          IN_KERNEL_MODULES_EXTRA: ${{ inputs.kernel_modules_extra }}
+          IN_KERNEL_MODULES_REMOVE: ${{ inputs.kernel_modules_remove }}
+          IN_KERNEL_CONFIG_EXTRA: ${{ inputs.kernel_config_extra }}
+          PLAN_REF: ${{ steps.ref.outputs.ref }}
+          PLAN_SHA: ${{ steps.ref.outputs.sha }}
+          PLAN_FP: ${{ steps.fp.outputs.fp }}
+          PLAN_CACHED: ${{ steps.lookup.outputs.cached }}
+          PLAN_BOARDS: ${{ steps.boards.outputs.board_count }}
+          PLAN_SIGNATURE: ${{ steps.names.outputs.builder }}
+          PROFILE_MODE: ${{ steps.profile.outputs.mode }}
+          PROFILE_COMMIT: ${{ steps.profile.outputs.commit }}
+          PROFILE_ITEMS: ${{ steps.profile.outputs.items }}
+        run: python3 scripts/run_summary.py image
 
       - name: Create releases once (parallel jobs only add assets)
         if: ${{ !inputs.check_only }}
@@ -344,9 +388,14 @@ jobs:
           gh release view "${BUILD_TAG}" >/dev/null 2>&1 ||
             gh release create "${BUILD_TAG}" --title "${BUILD_TAG}" --target "${GITHUB_SHA}" \
               --notes "Build in progress..." || true
-          gh release view rootfs_cache >/dev/null 2>&1 ||
+          CACHE_NOTES="Cache rootfs OpenWrt (dipakai ulang otomatis oleh workflow). Jangan dihapus manual; hanya 5 build terbaru yang disimpan."
+          if gh release view rootfs_cache >/dev/null 2>&1; then
+            # idempotent; repairs a release whose notes / prerelease flag were reset by an older upload
+            gh release edit rootfs_cache --prerelease --notes "${CACHE_NOTES}" || true
+          else
             gh release create rootfs_cache --title "rootfs_cache" --target "${GITHUB_SHA}" --prerelease \
-              --notes "Cache rootfs OpenWrt (dipakai ulang otomatis oleh workflow). Jangan dihapus manual; hanya 5 build terbaru yang disimpan." || true
+              --notes "${CACHE_NOTES}" || true
+          fi
           if [[ "${KERNEL_MODE}" == "compile" && "${KERNEL_PUBLISH}" == "true" ]]; then
             gh release view "${KERNEL_TAG}" >/dev/null 2>&1 ||
               gh release create "${KERNEL_TAG}" --title "${KERNEL_TAG}" --target "${GITHUB_SHA}" \
@@ -365,6 +414,12 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v6
+
+      - name: Apply config profile
+        if: ${{ inputs.config_profile != '' }}
+        uses: ./.github/actions/apply-profile
+        with:
+          kernel_mode: ${{ inputs.kernel_mode }}
 
       - name: Check modules, patches and kernel config (no compile)
         env:
@@ -399,6 +454,12 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v6
 
+      - name: Apply config profile
+        if: ${{ inputs.config_profile != '' }}
+        uses: ./.github/actions/apply-profile
+        with:
+          kernel_mode: ${{ inputs.kernel_mode }}
+
       - name: Prepare runner
         uses: ./.github/actions/prepare-runner
         with:
@@ -427,6 +488,7 @@ jobs:
             ${{ steps.kernel.outputs.output_path }}/*.ext-modules.txt
           retention-days: 3
           if-no-files-found: error
+          overwrite: true # "Re-run failed jobs" uploads the same name again
 
       - name: Upload kernel to Release
         uses: ophub/upload-to-releases@main
@@ -434,7 +496,7 @@ jobs:
         with:
           tag: kernel_${{ inputs.kernel_usage }}
           artifacts: ${{ steps.kernel.outputs.output_path }}/*.tar.gz
-          allow_updates: true
+          allow_updates: false # keep the release notes written in "prepare"
           remove_artifacts: false
           replaces_artifacts: true
           make_latest: false
@@ -450,8 +512,15 @@ jobs:
         run: |
           shopt -s nullglob
           files=()
-          for f in "${OUT}"/*.ext-modules.txt; do
-            [[ -s "${f}" ]] && files+=("${f}")
+          for tarball in "${OUT}"/*.tar.gz; do
+            version="$(basename "${tarball}" .tar.gz)"
+            [[ "${version}" == deb-* ]] && continue
+            if [[ -s "${OUT}/${version}.ext-modules.txt" ]]; then
+              files+=("${OUT}/${version}.ext-modules.txt")
+            else
+              # this build has no external modules: drop the manifest of an older build of the same version
+              gh release delete-asset "${TAG}" "${version}.ext-modules.txt" --yes >/dev/null 2>&1 || true
+            fi
           done
           [[ ${#files[@]} -gt 0 ]] && gh release upload "${TAG}" "${files[@]}" --clobber || true
 
@@ -470,6 +539,7 @@ jobs:
       OWRT_DIR: /builder/openwrt
       OWRT_REPO_URL: ${{ needs.prepare.outputs.repo_url }}
       OWRT_REF: ${{ needs.prepare.outputs.ref }}
+      OWRT_SHA: ${{ needs.prepare.outputs.sha }}
       OWRT_VERSION: ${{ needs.prepare.outputs.version }}
       OWRT_SERIES_BRANCH: ${{ needs.prepare.outputs.series_branch }}
       OWRT_FEEDS_URL: ${{ needs.prepare.outputs.feeds_url }}
@@ -485,11 +555,20 @@ jobs:
       ROOTFS_FP: ${{ needs.prepare.outputs.rootfs_fp }}
       OUT_DIR: /builder/output
       CCACHE_DIR: /builder/openwrt/.ccache
-      GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
+      # No GH_TOKEN here: this job runs diy-part*.sh (possibly from a config_profile). The token is
+      # passed only to the steps below that call `gh`, and the checkout does not persist credentials.
     steps:
       - name: Checkout
         uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Apply config profile
+        if: ${{ inputs.config_profile != '' }}
+        uses: ./.github/actions/apply-profile
+        with:
+          kernel_mode: ${{ inputs.kernel_mode }}
 
       - name: Prepare runner
         uses: ./.github/actions/prepare-runner
@@ -558,6 +637,7 @@ jobs:
         if: ${{ always() && steps.ccache_save.conclusion == 'success' }}
         continue-on-error: true
         env:
+          GH_TOKEN: ${{ github.token }}
           PREFIX: openwrt-${{ needs.prepare.outputs.ref }}-
         run: |
           ids="$(gh cache list --key "${PREFIX}" --limit 100 --json id,createdAt \
@@ -576,7 +656,8 @@ jobs:
         with:
           tag: rootfs_cache
           artifacts: /builder/output/*
-          allow_updates: true
+          allow_updates: false # true would reset the release notes and prerelease flag (created in "prepare")
+          prerelease: true
           remove_artifacts: false
           replaces_artifacts: true
           make_latest: false
@@ -584,6 +665,8 @@ jobs:
 
       - name: Keep only the newest rootfs builds in the cache
         if: ${{ !inputs.check_only }}
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: python3 scripts/rootfs_cache.py prune --keep 5
 
   #----------------------------------------------------------------------------
@@ -596,10 +679,16 @@ jobs:
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.prepare.outputs.board_matrix) }}
-    name: package-${{ matrix.chunk }} (${{ matrix.count }} boards)
+    name: package-${{ matrix.chunk }} (${{ matrix.count }} boards) · rootfs ${{ needs.prepare.outputs.rootfs_fp }}
     steps:
       - name: Checkout
         uses: actions/checkout@v6
+
+      - name: Apply config profile
+        if: ${{ inputs.config_profile != '' }}
+        uses: ./.github/actions/apply-profile
+        with:
+          kernel_mode: ${{ inputs.kernel_mode }}
 
       - name: Prepare runner
         uses: ./.github/actions/prepare-runner
@@ -671,10 +760,12 @@ jobs:
             auto="false"
 
             mkdir -p "${overlay}/etc/modules.d"
-            cat artifacts/kernel/*.ext-modules.txt 2>/dev/null | while IFS='|' read -r kname name autoload mods; do
-              [[ "${autoload}" == "yes" && -n "${mods}" ]] || continue
-              echo "${mods}" | tr ',' '\n' >> "${overlay}/etc/modules.d/80-ext-${name}"
-            done || true
+            for manifest in artifacts/kernel/*.ext-modules.txt; do # nullglob: no manifest = no loop
+              while IFS='|' read -r kname name autoload mods; do
+                [[ "${autoload}" == "yes" && -n "${mods}" ]] || continue
+                echo "${mods}" | tr ',' '\n' >> "${overlay}/etc/modules.d/80-ext-${name}"
+              done < "${manifest}"
+            done
           elif [[ "${KERNEL_MODE}" == "release" ]]; then
             mkdir -p artifacts/kernel-meta "${overlay}/etc/modules.d"
             gh release download "kernel_${KERNEL_USAGE}" --repo "${GITHUB_REPOSITORY}" \
@@ -726,7 +817,7 @@ jobs:
         with:
           tag: ${{ needs.prepare.outputs.build_tag }}
           artifacts: ${{ env.PACKAGED_OUTPUTPATH }}/*
-          allow_updates: true
+          allow_updates: false # the notes are written once, in "finalize"
           remove_artifacts: false
           replaces_artifacts: true
           make_latest: false
@@ -739,6 +830,7 @@ jobs:
     runs-on: ubuntu-24.04
     permissions:
       contents: write
+      actions: write # delete the config-profile artifact
     steps:
       - name: Write release notes
         env:
@@ -748,7 +840,10 @@ jobs:
           OWRT_REF: ${{ needs.prepare.outputs.ref }}
           OWRT_SHA: ${{ needs.prepare.outputs.sha }}
           KERNEL_MODE: ${{ inputs.kernel_mode }}
-          KERNEL_SIGN: ${{ needs.prepare.outputs.kernel_sign }}
+          SIGNATURE: ${{ needs.prepare.outputs.builder }}
+          PROFILE_URL: ${{ inputs.config_profile }}
+          PROFILE_MODE: ${{ needs.prepare.outputs.profile_mode }}
+          PROFILE_COMMIT: ${{ needs.prepare.outputs.profile_commit }}
           KERNELS: ${{ inputs.openwrt_kernel }}
           BOARD_COUNT: ${{ needs.prepare.outputs.board_count }}
           IP: ${{ inputs.openwrt_ip }}
@@ -757,15 +852,19 @@ jobs:
           CACHED: ${{ needs.prepare.outputs.rootfs_cached }}
           COMMITS: ${{ needs.prepare.outputs.ophub_commits }}
         run: |
-          sig=""
-          [[ "${KERNEL_MODE}" == "compile" ]] && sig="; signature: \`${KERNEL_SIGN}\`"
+          sig="banner image \`${SIGNATURE}\`"
+          [[ "${KERNEL_MODE}" == "compile" ]] && sig="kernel \`-${SIGNATURE}\`, ${sig}"
+          profile=""
+          [[ -n "${PROFILE_URL}" ]] && profile="- Config profile: \`${PROFILE_URL}\` (MODE=${PROFILE_MODE}, commit \`${PROFILE_COMMIT:0:12}\`)"
           rootfs="dibangun pada run ini"
           [[ "${CACHED}" == "true" ]] && rootfs="dipakai ulang dari cache"
           cat > notes.md <<EOF
           ### Informasi image OpenWrt
           - OpenWrt: \`${OWRT_REF}\` (commit \`${OWRT_SHA:0:12}\`), sumber stable resmi, dipaketkan dengan rantai OPHUB
           - Rootfs: ${rootfs} (sidik jari \`${FP}\`; config & daftar paket ada di Release \`rootfs_cache\`)
-          - Mode kernel: \`${KERNEL_MODE}\`; seri: \`${KERNELS}\`${sig}
+          - Mode kernel: \`${KERNEL_MODE}\`; seri: \`${KERNELS}\`
+          - Signature: ${sig}
+          ${profile}
           - Board pada build ini: ${BOARD_COUNT} (hasil package: ${RESULT})
           - IP bawaan: \`${IP}\`, user: \`root\`, password: \`password\`
           - Commit OPHUB yang dipakai: ${COMMITS}
@@ -774,4 +873,25 @@ jobs:
           ### Berkas
           - \`*.img.gz\`: image sistem per board
           EOF
-          gh release edit "${BUILD_TAG}" --notes-file notes.md --latest || true
+          sed -i '/^$/d' notes.md
+          # "latest" is what the online updater (luci-app-amlogic) follows: only a release that holds images
+          images="$(gh release view "${BUILD_TAG}" --json assets --jq '[.assets[].name | select(endswith(".img.gz"))] | length' || echo 0)"
+          if [[ "${images:-0}" -gt 0 ]]; then
+            gh release edit "${BUILD_TAG}" --notes-file notes.md --latest || true
+          else
+            gh release edit "${BUILD_TAG}" --notes-file notes.md || true
+          fi
+
+      # Packaging succeeded: the snapshot is no longer needed, delete it now instead of waiting for the
+      # 1-day retention. After a failure it stays, so "Re-run failed jobs" can still use it.
+      - name: Delete the config-profile snapshot
+        if: ${{ inputs.config_profile != '' && needs.package.result == 'success' }}
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          ids="$(gh api "repos/${GH_REPO}/actions/runs/${GITHUB_RUN_ID}/artifacts?name=config-profile" --jq '.artifacts[].id')" || ids=""
+          for id in ${ids}; do
+            gh api -X DELETE "repos/${GH_REPO}/actions/artifacts/${id}" && echo "Deleted artifact config-profile (${id})"
+          done

@@ -4,10 +4,10 @@
 #
 # Stages (run in this order by the workflow):
 #   clone      shallow clone the selected OpenWrt tag/branch
-#   feeds-pre  extra feeds / package repos (config/openwrt/sources.txt + input) + diy-part1.sh
+#   feeds-pre  extra feeds / package repos (config/openwrt/sources.txt + input) + diy-part1(.extra).sh
 #   feeds      scripts/feeds update + install
 #   overlay    files/ overlay: config/openwrt/files, inline uci-defaults, OPHUB repo link
-#   config     OPHUB compatibility tweaks, compose .config, diy-part2.sh
+#   config     OPHUB compatibility tweaks, compose .config, diy-part2(.extra).sh
 #   defconfig  make defconfig + verification of the resolved config + advisory audit of third-party kmod-*
 #   download   make download
 #   compile    make (parallel; on failure `make -j1 V=s` to expose the real error), logs kept in $OWRT_DIR/.build-logs
@@ -15,7 +15,7 @@
 #   collect    copy <fp>-rootfs.tar.gz / <fp>-config / <fp>-packages.manifest into $OUT_DIR
 #
 # Environment (set by the workflow):
-#   OWRT_DIR OWRT_REPO_URL OWRT_REF OWRT_VERSION OWRT_SERIES_BRANCH OWRT_FEEDS_URL
+#   OWRT_DIR OWRT_REPO_URL OWRT_REF OWRT_SHA OWRT_VERSION OWRT_SERIES_BRANCH OWRT_FEEDS_URL
 #   OWRT_IP USE_CCACHE EXTRA_PACKAGES EXTRA_SOURCES EXTRA_CONFIG UCI_INLINE STRICT_PACKAGES
 #   REPO_SLUG KERNEL_MODE KERNEL_REPO_SLUG ROOTFS_FP OUT_DIR
 #==============================================================================
@@ -51,11 +51,29 @@ export OWRT_DIR OWRT_VERSION OWRT_REF
 log() { echo -e "[ \033[94mINFO\033[0m ] $*"; }
 fail() { echo "::error::$*"; exit 1; }
 
+# diy-partN.sh (built-in) then diy-partN.extra.sh (from a config_profile). Each runs in its own bash
+# process, so `set -e` or `exit 0` in one cannot cut the other short.
+run_diy() { # <1|2>
+    local script
+    for script in "${CFG}/diy-part$1.sh" "${CFG}/diy-part$1.extra.sh"; do
+        [[ -f "${script}" ]] || continue
+        log "Running ${script##*/}"
+        bash "${script}"
+    done
+}
+
 stage_clone() {
     log "Cloning ${OWRT_REPO_URL} @ ${OWRT_REF}"
     rm -rf "${OWRT_DIR}"
     mkdir -p "$(dirname "${OWRT_DIR}")"
     git clone --depth=1 --branch "${OWRT_REF}" "${OWRT_REPO_URL}" "${OWRT_DIR}"
+    # A branch may move between the prepare job and this one. Build exactly the commit that is part
+    # of the rootfs fingerprint.
+    if [[ -n "${OWRT_SHA:-}" && "$(git -C "${OWRT_DIR}" rev-parse HEAD)" != "${OWRT_SHA}" ]]; then
+        log "${OWRT_REF} moved since the prepare job; checking out ${OWRT_SHA}"
+        git -C "${OWRT_DIR}" fetch --depth=1 origin "${OWRT_SHA}"
+        git -C "${OWRT_DIR}" checkout --quiet --detach "${OWRT_SHA}"
+    fi
     local sha
     sha="$(git -C "${OWRT_DIR}" rev-parse HEAD)"
     log "OpenWrt commit: ${sha}"
@@ -69,11 +87,8 @@ stage_clone() {
 stage_feeds_pre() {
     cd "${OWRT_DIR}"
     python3 "${SCRIPT_DIR}/openwrt_config.py" sources --owrt . \
-        --file "${CFG}/sources.txt" --spec "${EXTRA_SOURCES}"
-    if [[ -f "${CFG}/diy-part1.sh" ]]; then
-        log "Running diy-part1.sh"
-        bash "${CFG}/diy-part1.sh"
-    fi
+        --file "${CFG}/sources.txt" --spec="${EXTRA_SOURCES}"
+    run_diy 1
 }
 
 stage_feeds() {
@@ -163,14 +178,11 @@ stage_config() {
     [[ "${OWRT_VERSION}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] && version_arg=(--version "${OWRT_VERSION}" --feeds-url "${OWRT_FEEDS_URL}")
     python3 "${SCRIPT_DIR}/openwrt_config.py" compose \
         --seed "${CFG}/seed.config" --packages "${CFG}/packages.txt" \
-        --extra-packages "${EXTRA_PACKAGES}" --extra-config "${EXTRA_CONFIG}" \
+        --extra-packages="${EXTRA_PACKAGES}" --extra-config="${EXTRA_CONFIG}" \
         "${version_arg[@]}" --ccache "${USE_CCACHE}" --ccache-dir '$(TOPDIR)/.ccache' \
         --out .config --requested-out "${RUNNER_TEMP:-/tmp}/requested-packages.txt"
 
-    if [[ -f "${CFG}/diy-part2.sh" ]]; then
-        log "Running diy-part2.sh"
-        bash "${CFG}/diy-part2.sh"
-    fi
+    run_diy 2
 }
 
 stage_defconfig() {
@@ -184,7 +196,7 @@ stage_defconfig() {
     # here (also in check_only mode) instead of a compile failure after hours.
     python3 "${SCRIPT_DIR}/openwrt_config.py" audit-kmod --owrt . --config .config \
         --requested "${RUNNER_TEMP:-/tmp}/requested-packages.txt" \
-        --file "${CFG}/sources.txt" --spec "${EXTRA_SOURCES}" || true
+        --file "${CFG}/sources.txt" --spec="${EXTRA_SOURCES}" || true
 }
 
 stage_download() {
@@ -207,6 +219,7 @@ stage_compile() {
         # A parallel build hides the failing command. Re-run single threaded + verbose: everything that
         # already compiled is skipped, so this normally takes minutes and shows the real compiler error.
         echo "::warning::make -j${jobs} gagal (rc=${rc}); mengulang dengan make -j1 V=s untuk melihat error sebenarnya"
+        rc=0 # the retry decides: without this a successful retry was still reported as a failure
         make -j1 V=s 2>&1 | tee "${logdir}/make-retry.log" || rc=${PIPESTATUS[0]}
         [[ ${rc} -eq 0 ]] || { echo "ccache statistics:"; ccache -s 2>/dev/null || true; return "${rc}"; }
     fi

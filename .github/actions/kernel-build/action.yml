@@ -203,6 +203,7 @@ runs:
         path: /builder/compile-kernel/ext/logs
         retention-days: 7
         if-no-files-found: ignore
+        overwrite: true # "Re-run failed jobs" uploads the same name again
 
     - name: Collect results
       id: result

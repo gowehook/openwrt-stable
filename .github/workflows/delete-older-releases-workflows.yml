@@ -1,0 +1,83 @@
+#==============================================================================
+# Delete older Releases/Tags and workflow runs  (ophub/delete-releases-workflows)
+#
+# Membersihkan Release + Tag lama dan riwayat workflow runs lama: Build OpenWrt,
+# Compile kernel (custom), CI, dan lainnya (semua run yang sudah selesai).
+#
+#   * Release dengan tag yang memuat salah satu kata di releases_keep_keyword TIDAK dihapus:
+#       rootfs_cache  cache rootfs OpenWrt (dipakai ulang agar build 3-5 jam dilewati)
+#       kernel_       kernel kustom (sumber update kernel online & kernel_mode=release)
+#   * Yang dihitung "terbaru" hanya Release di luar keyword itu: Release image bulanan
+#     OpenWrt_openwrt_<seri>_<YYYY.MM> dan Release manual lain buatan Anda.
+#     Beri tag yang mengandung salah satu keyword untuk melindungi Release manual.
+#   * Berjalan otomatis tiap Minggu 03:00 UTC (nilai bawaan di bawah) dan bisa dijalankan manual.
+#     Hapus blok `schedule:` bila hanya ingin menjalankannya manual.
+#
+# Dibuat oleh tools/sync_ophub.py.
+#==============================================================================
+name: Delete older Releases and workflow runs
+
+run-name: "Bersih-bersih · ${{ github.event_name == 'schedule' && 'terjadwal' || 'manual' }} · simpan ${{ inputs.releases_keep_latest || '5' }} Release, run < ${{ inputs.workflows_keep_day || '7' }} hari"
+
+on:
+  workflow_dispatch:
+    inputs:
+      delete_releases:
+        description: "Hapus Release/Tag lama"
+        required: false
+        default: true
+        type: boolean
+      releases_keep_latest:
+        description: "Jumlah Release terbaru yang disimpan (di luar yang dilindungi keyword)"
+        required: false
+        default: "5"
+        type: string
+      releases_keep_keyword:
+        description: "Release yang tag-nya memuat keyword ini dilindungi (pisah '/'); jangan dikosongkan agar cache tetap aman"
+        required: false
+        default: "rootfs_cache/kernel_"
+        type: string
+      delete_tags:
+        description: "Hapus juga Tag dari Release yang dihapus"
+        required: false
+        default: true
+        type: boolean
+      delete_workflows:
+        description: "Hapus riwayat workflow runs lama"
+        required: false
+        default: true
+        type: boolean
+      workflows_keep_day:
+        description: "Run yang lebih baru dari N hari disimpan (run yang sedang berjalan tidak pernah dihapus)"
+        required: false
+        default: "7"
+        type: string
+      workflows_keep_keyword:
+        description: "Run yang namanya memuat keyword ini dilindungi (pisah '/'; kosong = tidak ada)"
+        required: false
+        default: ""
+        type: string
+  schedule:
+    - cron: "0 3 * * 0"
+
+permissions:
+  contents: write # delete Releases and Tags
+  actions: write # delete workflow runs
+
+jobs:
+  cleanup:
+    runs-on: ubuntu-24.04
+    if: ${{ github.event_name == 'schedule' || github.event.repository.owner.id == github.event.sender.id }}
+    steps:
+      # On a schedule there are no inputs: the defaults below apply (the keywords protect the caches).
+      - name: Delete older Releases, Tags and workflow runs
+        uses: ophub/delete-releases-workflows@main
+        with:
+          gh_token: ${{ secrets.GITHUB_TOKEN }}
+          delete_releases: ${{ github.event_name == 'schedule' || inputs.delete_releases }}
+          releases_keep_latest: ${{ inputs.releases_keep_latest || '5' }}
+          releases_keep_keyword: ${{ github.event_name == 'schedule' && 'rootfs_cache/kernel_' || inputs.releases_keep_keyword }}
+          delete_tags: ${{ github.event_name == 'schedule' || inputs.delete_tags }}
+          delete_workflows: ${{ github.event_name == 'schedule' || inputs.delete_workflows }}
+          workflows_keep_day: ${{ inputs.workflows_keep_day || '7' }}
+          workflows_keep_keyword: ${{ inputs.workflows_keep_keyword }}

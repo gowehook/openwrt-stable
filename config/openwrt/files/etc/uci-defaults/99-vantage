@@ -1,0 +1,9 @@
+#!/bin/sh
+
+# Theme
+if [ -d "/www/luci-static/vantage" ]; then
+    uci set luci.main.mediaurlbase='/luci-static/vantage'
+    uci commit luci
+fi
+
+exit 0

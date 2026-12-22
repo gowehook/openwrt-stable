@@ -134,6 +134,8 @@ class CompileStageTest(unittest.TestCase):
         write(fake, "#!/bin/bash\n"
                     "echo \"[fake make] $*\" >&2\n"
                     "[[ \"${FAKE_MAKE:-ok}\" == ok ]] && { echo build ok; exit 0; }\n"
+                    # flaky: the parallel build fails, the verbose -j1 retry succeeds (a typical race)
+                    "[[ \"${FAKE_MAKE}\" == flaky ]] && case \"$*\" in *V=s*) echo retry ok; exit 0;; esac\n"
                     f"case \"$*\" in *V=s*) cat {self.tmp}/retry.txt;; *) cat {self.tmp}/parallel.txt;; esac\n"
                     "exit 2\n")
         os.chmod(fake, os.stat(fake).st_mode | stat.S_IEXEC)
@@ -160,6 +162,13 @@ class CompileStageTest(unittest.TestCase):
         self.assertTrue(os.path.isfile(os.path.join(logs, "make.log")))
         self.assertTrue(os.path.isfile(os.path.join(logs, "make-retry.log")))
 
+    def test_retry_that_succeeds_is_a_success(self):
+        # regression: rc of the failed parallel build used to survive, so a good retry was still reported as failure
+        proc = self.stage("compile", FAKE_MAKE="flaky")
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn("V=s", proc.stdout + proc.stderr)
+        self.assertTrue(os.path.isfile(os.path.join(self.owrt, ".build-logs", "make-retry.log")))
+
     def test_diagnose_after_failure_names_the_package(self):
         self.stage("compile", FAKE_MAKE="fail")
         proc = self.stage("diagnose")
@@ -169,6 +178,46 @@ class CompileStageTest(unittest.TestCase):
 
     def test_diagnose_without_logs_is_harmless(self):
         self.assertEqual(self.stage("diagnose").returncode, 0)
+
+
+class DiyScriptsTest(unittest.TestCase):
+    """feeds-pre runs diy-part1.sh and then diy-part1.extra.sh (from a config_profile) as separate processes."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="diy-")
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        self.owrt = os.path.join(self.tmp, "owrt")
+        self.cfg = os.path.join(self.tmp, "config", "openwrt")
+        os.makedirs(self.owrt)
+        write(os.path.join(self.owrt, "feeds.conf.default"), "src-git packages https://example.com/p.git\n")
+        write(os.path.join(self.cfg, "sources.txt"), "")
+
+    def feeds_pre(self):
+        env = dict(os.environ, OWRT_DIR=self.owrt, WORKSPACE=self.tmp, EXTRA_SOURCES="", OWRT_REF="v25.12.6")
+        return subprocess.run(["bash", os.path.join(SCRIPTS, "openwrt-build.sh"), "feeds-pre"], capture_output=True,
+                              text=True, env=env)
+
+    def test_extra_script_runs_after_a_builtin_script_that_exits_early(self):
+        # `set -e; exit 0` in the built-in script must not cut the profile's script short (why they are not merged)
+        write(os.path.join(self.cfg, "diy-part1.sh"), "set -e\necho builtin >> order.txt\nexit 0\n")
+        write(os.path.join(self.cfg, "diy-part1.extra.sh"), "echo extra >> order.txt\n")
+        proc = self.feeds_pre()
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertEqual(read(os.path.join(self.owrt, "order.txt")).split(), ["builtin", "extra"])
+
+    def test_extra_script_alone_and_failure_propagates(self):
+        write(os.path.join(self.cfg, "diy-part1.extra.sh"), "echo extra >> order.txt\nexit 3\n")
+        proc = self.feeds_pre()
+        self.assertNotEqual(proc.returncode, 0)  # a failing profile script fails the stage
+        self.assertEqual(read(os.path.join(self.owrt, "order.txt")).split(), ["extra"])
+
+    def test_no_diy_scripts_is_fine(self):
+        self.assertEqual(self.feeds_pre().returncode, 0)
+
+
+def read(path):
+    with open(path, encoding="utf-8") as fh:
+        return fh.read()
 
 
 if __name__ == "__main__":

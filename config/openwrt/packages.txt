@@ -11,68 +11,819 @@
 # di workflow, contoh:  luci-app-statistics collectd -ppp -ppp-mod-pppoe
 # =============================================================================
 
-# --- [A] Ekosistem OPHUB (jangan dihapus kecuali paham risikonya) -------------
-# luci-app-amlogic = menu install/update OpenWrt & kernel di STB.
+
+
+# ---------------------------------------------------------------------------
+# [A] EKOSISTEM OPHUB
+# ---------------------------------------------------------------------------
 luci luci-app-amlogic
-# Dependensi skrip openwrt-install-amlogic / openwrt-update / openwrt-kernel / backup
+# [OPHUB-BASE] luci-app-amlogic adalah antarmuka pengelolaan OPHUB.
+# [OPHUB-BASE] luci adalah framework LuCI. Pertahankan jika memakai antarmuka web.
+
 bash blkid block-mount curl dosfstools e2fsprogs fdisk jq losetup lsblk parted perl pv uuidgen
+# [OPHUB-BASE] Shell dan utilitas disk/partisi, unduh, JSON, loop device, UUID,
+#              filesystem tools, dan progress viewer untuk workflow pengelolaan.
+# Jangan buang hanya karena tidak dipakai sehari-hari; skrip install/backup/
+# restore/update bisa memanggil utilitas ini.
+
 btrfs-progs f2fs-tools mkf2fs xfs-fsck xfs-mkfs partx-utils cfdisk
+# [OPHUB-BASE/FITUR] Tool userspace untuk filesystem/partisi.
+# btrfs-progs: kelola Btrfs; f2fs-tools/mkf2fs: F2FS; xfs-*: XFS;
+# partx-utils/cfdisk: operasi partisi. Tool userspace tidak otomatis memasang
+# driver kernel filesystem; driver kmod dibahas di bagian KMOD.
+
 pigz bsdtar gzip bzip2 unzip xz xz-utils zstd
-# Modul perl yang dipakai fixcpufreq.pl / balethirq.pl
+# [OPHUB-BASE] Arsip/kompresi yang dapat dipakai skrip image/backup.
+# pigz: gzip paralel; bsdtar: tar/libarchive; lainnya menangani format arsip.
+
 perlbase-base perlbase-bytes perlbase-charnames perlbase-class perlbase-config perlbase-cwd
 perlbase-dynaloader perlbase-errno perlbase-essential perlbase-fcntl perlbase-file
 perlbase-filehandle perlbase-getopt perlbase-i18n perlbase-integer perlbase-io perlbase-list
 perlbase-locale perlbase-params perlbase-posix perlbase-re perlbase-scalar perlbase-selectsaver
 perlbase-socket perlbase-symbol perlbase-tie perlbase-time perlbase-unicode perlbase-unicore
 perlbase-utf8 perlbase-xsloader
+# [OPHUB-BASE/CEK-BRANCH] Modul inti Perl yang dibutuhkan skrip tertentu.
+# Catatan koreksi: perlbase-time SUDAH ADA di daftar asli ini.
+# Dokumentasi baseline OPHUB juga mencantumkan perl-http-date; tambahkan bila
+# paket tersedia pada branch yang digunakan. Jangan menganggap semua modul Perl
+# di atas adalah dependency langsung luci-app-amlogic.
 
-# --- [B] Tools & LuCI dasar (OpenWrt 25.12+ memakai apk via luci-app-package-manager) ---
-ca-bundle ca-certificates wget-ssl ip-full ethtool iperf3 iftop nano
-luci-app-firewall luci-app-package-manager luci-theme-bootstrap
-luci-app-ttyd ttyd
-luci-app-upnp miniupnpd-nftables
-luci-app-ddns ddns-scripts
-luci-app-samba4 samba4-server
-wireguard-tools luci-proto-wireguard
+# Tambahan yang tercantum di daftar "Required OpenWrt Options" OPHUB tetapi
+# belum terlihat di packages.txt asli:
+perl-http-date
+hostapd-common
+iw
+wireless-regdb
+f2fsck
+zoneinfo-europe
+acpid
+gawk
+kmod-brcmutil
+kmod-cfg80211
+kmod-mac80211
+# Keterangan: cocokkan kembali dengan dokumentasi OPHUB dan branch target.
+# kmod wireless di daftar baseline OPHUB adalah baseline proyek, bukan bukti
+# semua board mempunyai Wi-Fi Broadcom.
 
-# --- [C] Kernel module (hanya untuk metadata dependensi & /etc/modules.d) -----
-# Modul .ko sebenarnya berasal dari kernel OPHUB, bukan dari OpenWrt. Paket kmod di
-# sini membuat apk menganggap dependensi sudah terpenuhi dan menyediakan
-# file autoload di /etc/modules.d.
-kmod-fs-btrfs kmod-fs-ext4 kmod-fs-f2fs kmod-fs-vfat kmod-fs-xfs kmod-fs-exfat kmod-fs-ntfs3
-kmod-usb-core kmod-usb2 kmod-usb3 kmod-usb-storage kmod-usb-storage-uas
-kmod-usb-net-asix-ax88179 kmod-usb-net-rtl8152 kmod-usb-net-cdc-ether kmod-usb-net-cdc-ncm
-kmod-usb-net-rndis kmod-usb-net-qmi-wwan kmod-usb-net-cdc-mbim
-kmod-usb-serial kmod-usb-serial-option kmod-usb-serial-wwan kmod-usb-serial-ch341
-kmod-usb-serial-cp210x kmod-usb-serial-pl2303 kmod-usb-wdm
-kmod-tun kmod-veth kmod-macvlan kmod-ipip kmod-bonding kmod-tcp-bbr kmod-fuse kmod-inet-diag
-kmod-nft-offload kmod-nft-tproxy kmod-nft-socket kmod-nft-fib kmod-nft-nat
-kmod-wireguard kmod-ppp kmod-pppoe kmod-pppox
+# ---------------------------------------------------------------------------
+# [B] BASE SYSTEM, TLS OPENSSL & DNS
+# ---------------------------------------------------------------------------
+ca-bundle ca-certificates wget-ssl
+# [BASE-SYSTEM] CA certificate dan wget dengan TLS untuk HTTPS yang tervalidasi.
 
-# --- [D] Wi-Fi bawaan STB (opsional, hapus tanda # untuk mengaktifkan) -------
-# kmod-cfg80211 kmod-mac80211 kmod-brcmfmac kmod-brcmutil wpad-basic-mbedtls iw wireless-regdb
+ip-full ethtool iperf3 iftop
+# [BASE-SYSTEM/OPSIONAL] ip-full: utilitas ip lebih lengkap; ethtool: inspeksi/
+# konfigurasi Ethernet; iperf3: uji throughput; iftop: monitor trafik.
+# ethtool/ip-full berguna di banyak sistem; iperf3/iftop hanya jika diagnostik
+# jaringan dibutuhkan. Bukan driver hardware.
 
-# --- [E] Contoh hapus / ganti paket bawaan (aktifkan jika perlu) -------------
-# dnsmasq-full -dnsmasq
-# -ppp -ppp-mod-pppoe -kmod-ppp -kmod-pppoe -kmod-pppox
-# -luci-app-ddns -ddns-scripts
+blockd mount-utils attendedsysupgrade-common libstdcpp
+# [FITUR/CEK-BRANCH] blockd dan mount-utils untuk pengelolaan block/mount;
+# attendedsysupgrade-common untuk fitur sysupgrade terkelola; libstdcpp adalah
+# runtime C++ yang diperlukan aplikasi yang link ke libstdc++.
+# Pertahankan sesuai fitur aplikasi yang dipasang.
 
-# --- [F] Paket pendamping modul kernel eksternal (sesuaikan dengan sources.txt & modules.txt) ---
-# OpenAppFilter (butuh `pkg OpenAppFilter ...` di sources.txt):
+dnsmasq-full -dnsmasq
+# [BASE-SYSTEM] Memilih dnsmasq-full dan menyingkirkan varian dnsmasq biasa.
+# Sintaks "-dnsmasq" adalah permintaan penghapusan paket konflik di konfigurasi
+# build, bukan nama paket yang dipasang.
+
+libustream-openssl -libustream-mbedtls
+# [BASE-SYSTEM] Memilih backend TLS OpenSSL untuk libustream dan menghapus
+# backend mbedTLS agar tidak terjadi pilihan backend ganda.
+
+libopenssl-conf libopenssl-devcrypto libopenssl-legacy openssl-util
+# [FITUR/CEK-BRANCH] Komponen OpenSSL tambahan. devcrypto/legacy tidak otomatis
+# diperlukan semua pengguna; cek dependency dan kebutuhan kompatibilitas.
+
+# ---------------------------------------------------------------------------
+# [C] LUCI - APLIKASI, TEMA, PROTOKOL, TERJEMAHAN
+# ---------------------------------------------------------------------------
+luci-app-firewall luci-app-package-manager
+# [BASE-SYSTEM] Pengelolaan firewall dan paket dari LuCI.
+
+luci-app-ddns
+# [FITUR] Dynamic DNS; aktifkan jika host perlu nama DNS yang diperbarui otomatis.
+
+luci-app-ttyd
+# [FITUR] Terminal web; pertimbangkan implikasi keamanan, batasi akses.
+
+luci-app-upnp
+# [FITUR] UPnP/NAT-PMP untuk membuka port otomatis; aktifkan hanya jika dibutuhkan.
+# UPnP dapat memperbesar permukaan serangan bila diekspos ke jaringan tidak tepercaya.
+
+# luci-app-samba4
+# [FITUR] Antarmuka konfigurasi Samba/SMB file sharing.
+
+# luci-app-frpc luci-app-frps
+# [FITUR] Front-end/back-end FRP tunneling. frpc = client, frps = server.
+# Umumnya hanya satu sisi yang diperlukan sesuai topologi.
+
+# luci-app-attendedsysupgrade
+# [FITUR/CEK-BRANCH] UI untuk attended sysupgrade; membutuhkan backend terkait.
+
+luci-theme-bootstrap luci-theme-material
+# [OPSIONAL] Tema LuCI. Biasanya pilih satu tema default; dua tema dapat dipasang
+# jika memang ingin pilihan tema. Bukan kebutuhan OPHUB.
+
+luci-proto-wireguard
+# [FITUR] Integrasi WireGuard di LuCI; perlu wireguard-tools dan kmod-wireguard.
+
+luci-proto-3g luci-proto-ncm luci-proto-qmi
+# [FITUR/HARDWARE] Integrasi koneksi modem seluler. Pilih sesuai protokol modem:
+# 3g untuk modem/PPP lama; NCM untuk modem USB NCM; QMI untuk modem Qualcomm QMI.
+
+luci-proto-ipip
+# [FITUR] Antarmuka tunnel IP-in-IP; hanya jika jaringan menggunakannya.
+
+luci-proto-openconnect
+# [FITUR] Integrasi OpenConnect VPN; hanya jika menggunakan VPN tersebut.
+
+luci-proto-relay
+# [FITUR] Relay bridge; hanya jika topologi jaringan membutuhkan relayd.
+
+# Terjemahan Mandarin (zh-cn). Hapus/comment jika tidak menggunakan bahasa ini.
+# luci-i18n-amlogic-zh-cn luci-i18n-attendedsysupgrade-zh-cn luci-i18n-base-zh-cn
+# luci-i18n-ddns-zh-cn luci-i18n-firewall-zh-cn luci-i18n-frpc-zh-cn luci-i18n-frps-zh-cn
+# luci-i18n-package-manager-zh-cn luci-i18n-samba4-zh-cn luci-i18n-ttyd-zh-cn luci-i18n-upnp-zh-cn
+# [OPSIONAL] Paket terjemahan hanya berguna jika locale zh-cn dipilih.
+# Terjemahan harus cocok dengan aplikasi LuCI yang dipasang.
+
+# ---------------------------------------------------------------------------
+# [D] NETWORK, VPN, PROXY & FIREWALL
+# ---------------------------------------------------------------------------
+ddns-scripts ddns-scripts-services
+# [FITUR] Skrip DDNS dan provider tambahan; diperlukan jika DDNS digunakan.
+
+miniupnpd-nftables
+# [FITUR] Daemon UPnP/NAT-PMP untuk firewall nftables; gunakan hanya jika UPnP
+# memang diaktifkan. Harus konsisten dengan luci-app-upnp dan firewall backend.
+
+ttyd
+# [FITUR] Daemon terminal web; sesuai luci-app-ttyd.
+
+ipip
+# [FITUR] Utilitas/protokol tunnel IPIP; cocokkan dengan kebutuhan kernel/network.
+
+ipset ip6tables-nft iptables-mod-extra iptables-mod-tproxy
+# [FITUR/CEK-BRANCH] Ekstensi firewall/compatibility. OpenWrt modern umumnya
+# menggunakan firewall4/nftables; paket iptables-* hanya jika rule/aplikasi
+# memerlukannya. ipset adalah mekanisme set alamat lama/kompatibilitas.
+
+openconnect vpnc-scripts
+# [FITUR] Client OpenConnect dan skrip integrasi VPN; hanya jika memakai VPN.
+
+wireguard-tools
+# [FITUR] Utilitas userspace WireGuard; membutuhkan kmod-wireguard.
+
+# frpc frps
+# [FITUR] FRP client/server; pasang hanya peran yang digunakan.
+
+relayd
+# [FITUR] Relay daemon untuk konfigurasi relay bridge.
+
+batctl-default
+# [FITUR] Tool userspace B.A.T.M.A.N. Advanced; hanya jika membangun mesh batman-adv.
+# Perlu kmod-batman-adv yang sesuai jika tersedia/diperlukan di branch.
+
+proto-bonding
+# [FITUR] Integrasi protokol bonding; perlu dukungan kernel bonding.
+
+# ---------------------------------------------------------------------------
+# [E] MODEM WWAN 4G/5G - HAPUS JIKA TIDAK MENGGUNAKAN MODEM SELULER
+# ---------------------------------------------------------------------------
+chat comgt comgt-ncm
+# [FITUR/HARDWARE] Tool/skrip modem serial/AT dan NCM. Tidak dibutuhkan STB tanpa
+# modem USB/serial seluler.
+
+uqmi qmi-utils
+# [FITUR/HARDWARE] Utilitas untuk modem berbasis Qualcomm MSM Interface (QMI).
+
+wwan
+# [FITUR/CEK-BRANCH] Komponen WWAN; ketersediaan/nama bisa berubah antar branch.
+
+usb-modeswitch usbids
+# [FITUR/HARDWARE] Mengubah mode modem USB yang awalnya terdeteksi sebagai storage/
+# CD-ROM ke mode modem; usbids menyediakan database identitas USB.
+
+# ---------------------------------------------------------------------------
+# [F] STORAGE, SAMBA4 & ZONA WAKTU
+# ---------------------------------------------------------------------------
+# samba4-server samba4-admin samba4-client samba4-utils
+# [FITUR] Server/admin/client/utilitas SMB. Jika STB hanya router dan tidak
+# menyediakan file sharing, seluruh kelompok Samba bisa dihilangkan.
+# luci-app-samba4 di bagian C memerlukan komponen Samba server yang sesuai.
+
+attr chattr lsattr
+# [FITUR/OPHUB] Atribut extended filesystem dan tool chattr/lsattr.
+# chattr/lsattr mungkin disediakan oleh paket attr/coreutils bergantung branch;
+# verifikasi nama paket yang benar di feeds.
+
+sysfsutils
+# [OPSIONAL] Utilitas membaca/menulis atribut sysfs; hanya jika skrip/admin
+# membutuhkannya. Jangan menulis sysfs sembarangan.
+
+zoneinfo-core zoneinfo-asia zoneinfo-america
+# [BASE-SYSTEM/OPHUB] Data zona waktu. Pilih region yang digunakan; dokumentasi
+# baseline OPHUB juga menyebut zoneinfo-europe (belum ada di daftar asli).
+# zoneinfo-core biasanya berisi data inti; region spesifik menambah zona setempat.
+
+# ---------------------------------------------------------------------------
+# [G] CLI, PYTHON, CONTAINER & BENCHMARK - FOOTPRINT DAPAT BESAR
+# ---------------------------------------------------------------------------
+nano vim
+# [OPSIONAL/OPHUB] Editor teks; dokumentasi baseline OPHUB mencantumkan nano
+# dan vim. Jika mengikuti baseline, pertahankan; image minimal bisa memilih satu
+# hanya setelah memastikan tidak ada skrip/panduan yang mengandalkan keduanya.
+
+screen
+# [OPSIONAL] Multiplexer terminal; tidak wajib untuk operasi router dasar.
+
+coreutils coreutils-base64 coreutils-dd coreutils-df coreutils-nohup coreutils-tail
+coreutils-timeout coreutils-touch coreutils-tr coreutils-truncate
+# [OPHUB-BASE] Utilitas GNU coreutils dan subpaket yang disebut dalam dokumentasi
+# OPHUB. Hindari menghapus subpaket sebelum memeriksa pemanggilan di skrip.
+
+file getopt grep iconv io lscpu lsof pciids pciutils sed tar whereis lm-sensors
+# [OPSIONAL/DIAGNOSTIK] Tool inspeksi file, proses, CPU, PCI, sensor, dan CLI.
+# pciutils hanya berguna jika target memiliki PCI/PCIe atau perlu inspeksi bus;
+# lscpu tetap dapat memberi info CPU meski platform bukan x86.
+# lm-sensors memerlukan driver hwmon yang sesuai agar sensor tertentu terbaca.
+
+python3-light python3-ctypes python3-logging python3-yaml
+# [OPHUB-BASE/FITUR] Python runtime dan modul yang disebut baseline OPHUB.
+# python3-light adalah runtime ringan; modul tambahan sesuai skrip Python.
+
+# containerd runc tini
+# [FITUR/OPSIONAL - FOOTPRINT BESAR] Runtime container OCI. Hanya jika akan
+# menjalankan container; membutuhkan cgroups, namespace, storage/network yang
+# cocok dan ruang RAM/flash. Bukan kebutuhan OPHUB dasar.
+
+# git
+# [OPHUB-BASE/OPSIONAL] Git untuk mengambil/mengelola source; baseline OPHUB
+# mencantumkan git. Tidak harus ada pada image runtime minimal jika tidak dipakai.
+
+coremark
+# [OPHUB-BASE/OPSIONAL] Benchmark CPU. Dokumentasi baseline OPHUB mencantumkan
+# coremark; bukan driver dan bukan kebutuhan runtime router pada umumnya.
+
+# ---------------------------------------------------------------------------
+# [H] WIRELESS USERSPACE & FIRMWARE
+# ---------------------------------------------------------------------------
+wireless-tools wpa-cli wpad-mesh-openssl iwinfo libiwinfo-lua
+# [FITUR WIRELESS] Userspace untuk konfigurasi/status Wi-Fi.
+# wpad-mesh-openssl menyediakan WPA/hostapd/wpa_supplicant varian mesh/OpenSSL;
+# wpa-cli adalah CLI; iwinfo/libiwinfo-lua untuk informasi wireless.
+# wireless-tools adalah tool legacy; iw (iw modern) disebut dalam baseline OPHUB
+# tetapi belum tercantum di daftar asli.
+# TANPA Wi-Fi: paket-paket ini umumnya tidak diperlukan, kecuali workflow OPHUB
+# atau layanan lain secara eksplisit memerlukannya.
+
+# Firmware Wi-Fi - firmware BUKAN driver kernel.
+# Pilih firmware yang cocok dengan chip + driver; jangan masukkan semua firmware.
+# ath10k-board-qca9377 ath10k-firmware-qca9377
+# [HARDWARE] Firmware/board data untuk keluarga Qualcomm Atheros QCA9377 + ath10k.
+# Hanya jika chip QCA9377 teridentifikasi dan driver yang cocok dipakai.
+
+# ath9k-htc-firmware
+# [HARDWARE] Firmware untuk dongle USB Wi-Fi yang menggunakan driver ath9k_htc.
+
+# brcmfmac-firmware-4329-sdio brcmfmac-firmware-43430a0-sdio brcmfmac-firmware-usb
+# [HARDWARE] Firmware Broadcom/Cypress FullMAC untuk varian chip/bus tertentu.
+# 4329-sdio dan 43430a0-sdio adalah target SDIO tertentu; firmware-usb hanya
+# untuk perangkat Broadcom USB yang cocok. Jangan pilih berdasarkan merek saja.
+
+# carl9170-firmware
+# [HARDWARE] Firmware dongle USB Atheros AR9170 yang memakai carl9170.
+
+# cypress-firmware-4339-sdio
+# [HARDWARE] Firmware Cypress/Broadcom 4339 SDIO; cocokkan board/chip dan nama
+# firmware yang diminta driver.
+
+# mt7601u-firmware
+# [HARDWARE] Firmware untuk Wi-Fi USB MediaTek/Ralink MT7601U.
+
+# p54-usb-firmware
+# [HARDWARE] Firmware perangkat Wi-Fi USB Prism54 yang memakai driver p54usb.
+
+# rs9113-firmware
+# [HARDWARE/CEK-BRANCH] Firmware untuk modul RS9113; hanya jika modul tersebut
+# ada dan driver yang sesuai tersedia pada branch target.
+
+# rt2800-pci-firmware
+# [HARDWARE] Firmware untuk perangkat Ralink/MediaTek tertentu di bus PCI/PCIe.
+
+# rt2800-usb-firmware rt73-usb-firmware
+# [HARDWARE] Firmware untuk keluarga dongle USB Ralink yang sesuai driver rt2800usb/
+# rt73usb; tidak diperlukan untuk perangkat tanpa dongle tersebut.
+
+# rtl8188eu-firmware rtl8192ce-firmware rtl8192cu-firmware rtl8192de-firmware
+# rtl8192eu-firmware rtl8192se-firmware rtl8723au-firmware rtl8723bu-firmware
+# rtl8821ae-firmware rtl8822be-firmware rtl8822ce-firmware
+# [HARDWARE/CEK-BRANCH] Firmware Realtek untuk model dan bus tertentu.
+# Cocokkan nomor chipset persis; nama keluarga 8192/8723/8821/8822 tidak saling
+# menggantikan. Beberapa driver/firmware mungkin tidak tersedia di branch baru.
+
+# Firmware Bluetooth, Ethernet NIC, dan USB serial
+# rtl8761a-firmware rtl8761b-firmware rtl8761bu-firmware
+# [HARDWARE] Firmware Bluetooth Realtek untuk varian RTL8761 tertentu.
+# Hanya jika perangkat Bluetooth/dongle memakai chip yang cocok; perlu driver
+# Bluetooth USB/transport terkait.
+
+# r8152-firmware r8169-firmware
+# [HARDWARE/CEK-BRANCH] Firmware untuk keluarga NIC Realtek yang memerlukannya.
+# Driver USB RTL8152 dan driver PCIe RTL8169 adalah dua jalur berbeda; firmware
+# tidak berarti driver otomatis terpasang.
+
+# edgeport-firmware
+# [HARDWARE] Firmware perangkat USB serial Digi Edgeport; biasanya tidak
+# diperlukan pada STB biasa.
+
+# ---------------------------------------------------------------------------
+# [I] KERNEL MODULES (kmod-*) - PILIH BERDASARKAN FITUR / HARDWARE
+# ---------------------------------------------------------------------------
+# PENTING:
+#   kmod adalah modul kernel. Paket harus cocok dengan versi kernel target.
+#   Driver hardware hanya diaktifkan bila perangkat cocok.
+#   Beberapa kmod adalah dependency dari kmod/aplikasi lain; biarkan dependency
+#   package manager menariknya bila memungkinkan.
+#   Daftar di bawah mempertahankan item asli, dengan catatan fungsi dan syarat.
+
+# [I-1] Netfilter / firewall / routing / bridge
+kmod-br-netfilter
+# [FITUR] Bridge netfilter; diperlukan jika firewall/rule harus memproses trafik
+# yang melewati Linux bridge.
+
+kmod-dummy
+# [OPSIONAL] Dummy network interface; untuk testing/routing/skrip khusus.
+
+kmod-ip6tables kmod-ipt-conntrack kmod-ipt-conntrack-extra kmod-ipt-extra
+kmod-ipt-ipset kmod-ipt-nat kmod-ipt-nat6 kmod-ipt-physdev kmod-ipt-tproxy
+# [FITUR/CEK-BRANCH] Kompatibilitas xtables/iptables IPv4/IPv6 dan match/target
+# tambahan. Pada OpenWrt firewall4/nftables, jangan pasang semua kecuali paket
+# atau konfigurasi memang membutuhkan iptables legacy/compat.
+
+kmod-netlink-diag
+# [OPSIONAL] Diagnostik socket melalui netlink; untuk tool monitoring tertentu.
+
+kmod-nf-conncount kmod-nf-ipt6 kmod-nf-ipvs kmod-nf-nat6 kmod-nf-xtables
+# [FITUR/CEK-BRANCH] Kernel netfilter: connection count, IPv6 iptables,
+# IP Virtual Server/load balancing, NAT6, xtables. Pilih sesuai fitur firewall.
+
+kmod-nft-arp kmod-nft-bridge kmod-nft-fib kmod-nft-nat kmod-nft-netdev
+kmod-nft-offload kmod-nft-socket kmod-nft-tproxy
+# [FITUR] Ekstensi nftables untuk ARP, bridge, FIB, NAT, netdev, hardware/software
+# offload, socket match, dan transparent proxy. Tidak semuanya wajib untuk
+# firewall4 dasar; pilih sesuai rule/fitur.
+
+kmod-sched-connmark
+# [FITUR] Scheduler/qdisc yang memakai connection mark; untuk QoS/routing
+# policy tertentu.
+
+# [I-2] Network / tunnel / QRTR
+kmod-bonding
+# [FITUR] Linux bonding (menggabungkan beberapa NIC); hanya jika memakai bonding.
+
+kmod-dnsresolver
+# [CEK-BRANCH] Komponen resolver kernel/fitur terkait; pastikan nama dan dependency
+# tersedia pada branch target sebelum dipilih.
+
+kmod-macsec
+# [FITUR] MACsec Ethernet encryption; hanya jika link Ethernet memakai MACsec.
+
+kmod-pppox
+# [FITUR] PPPoX (PPP over Ethernet/ATM); biasanya dibutuhkan oleh layanan PPPoE
+# melalui dependency terkait. Jangan hapus jika WAN memakai PPPoE tanpa cek.
+
+kmod-tun
+# [FITUR] TUN/TAP virtual network device; diperlukan VPN/tunnel tertentu.
+
+kmod-tcp-bbr
+# [FITUR/CEK-BRANCH] TCP congestion control BBR; aktifkan bila kernel branch
+# menyediakan dan ingin memakai algoritma BBR.
+
+kmod-veth
+# [FITUR] Virtual Ethernet pair; umum untuk container/network namespace.
+
+kmod-wireguard
+# [FITUR] Kernel WireGuard; wajib jika memakai WireGuard (wireguard-tools saja
+# tidak cukup).
+
+kmod-qrtr kmod-qrtr-mhi
+# [HARDWARE] Qualcomm IPC Router (QRTR); qrtr-mhi untuk transport MHI.
+# Relevan untuk modem/SoC Qualcomm tertentu, bukan semua modem USB.
+# Perlu hardware/driver MHI yang cocok.
+
+# [I-3] Crypto
+kmod-crypto-arc4 kmod-crypto-authenc kmod-crypto-cbc kmod-crypto-ccm
+kmod-crypto-chacha20poly1305 kmod-crypto-cmac kmod-crypto-cts kmod-crypto-des
+kmod-crypto-ecb kmod-crypto-krb5 kmod-crypto-md4 kmod-crypto-md5
+kmod-crypto-michael-mic kmod-crypto-sha1 kmod-crypto-user
+# [DEPENDENCY/CEK-BRANCH] Algoritma/antarmuka crypto kernel. Banyak layanan menarik
+# algoritma yang diperlukan sebagai dependency; jangan memasukkan semua hanya
+# karena namanya "crypto". Beberapa algoritma lama (DES/MD4/MD5/ARC4) lemah/legacy.
+
+kmod-cryptodev
+# [FITUR/CEK-BRANCH] Antarmuka cryptodev untuk aplikasi userspace tertentu;
+# bukan akselerasi crypto universal dan tidak diperlukan OpenSSL biasa pada
+# kebanyakan konfigurasi.
+
+# [I-4] Filesystems
+kmod-cdrom
+# [HARDWARE/FITUR] Dukungan perangkat CD-ROM/optical drive; biasanya tidak ada
+# pada STB, kecuali perangkat USB optical.
+
+kmod-fs-autofs4
+# [FITUR] Automounter filesystem autofs; hanya jika automount autofs dipakai.
+
+kmod-fs-btrfs
+# [FITUR] Driver kernel Btrfs; pasangkan jika akan mount Btrfs. btrfs-progs saja
+# tidak cukup untuk mount bila driver kernel tidak tersedia.
+
+kmod-fs-cifs kmod-fs-smbfs-common
+# [FITUR] Client mount SMB/CIFS; berguna jika OpenWrt mengakses share jaringan.
+# samba4-server tidak otomatis memerlukan CIFS client untuk melayani SMB.
+
+kmod-fs-exfat
+# [FITUR] Mount filesystem exFAT pada storage eksternal.
+
+kmod-fs-exportfs
+# [FITUR] Infrastruktur export filesystem untuk NFS server/ekspor tertentu.
+
+kmod-fs-ext4
+# [FITUR] Mount filesystem ext4; umum untuk storage Linux, jika memang akan mount.
+
+kmod-fs-f2fs
+# [FITUR] Mount F2FS; gunakan bila partisi/storage menggunakan F2FS.
+
+kmod-fs-hfs kmod-fs-hfsplus
+# [FITUR] Mount filesystem HFS/HFS+; biasanya hanya jika perlu membaca disk Apple lama.
+
+kmod-fs-isofs
+# [FITUR] ISO9660 filesystem; hanya jika mount image/CD ISO diperlukan.
+
+kmod-fs-jfs
+# [FITUR] Filesystem JFS; hanya untuk media yang diformat JFS.
+
+kmod-fs-msdos kmod-fs-vfat
+# [FITUR] FAT/MS-DOS/VFAT; berguna untuk media removable/boot partition FAT.
+
+kmod-fs-netfs
+# [CEK-BRANCH] Infrastruktur filesystem jaringan pada kernel branch tertentu;
+# verifikasi dependency dari NFS/CIFS sebelum memilih manual.
+
+kmod-fs-nfs kmod-fs-nfs-common kmod-fs-nfs-common-rpcsec
+kmod-fs-nfs-v3 kmod-fs-nfs-v4
+# [FITUR] Client NFS dan versi/protokol terkait; pilih jika mount NFS diperlukan.
+# Paket -common dan rpcsec adalah komponen pendukung, biasanya dependency.
+
+kmod-fs-nfsd
+# [FITUR] NFS server; hanya jika STB akan mengekspor filesystem melalui NFS.
+
+kmod-fs-ntfs3
+# [FITUR] Driver kernel NTFS3; mount volume NTFS bila diperlukan.
+
+kmod-fs-squashfs
+# [BASE-SYSTEM/CEK-TARGET] SquashFS read-only. Jangan hapus jika image/rootfs
+# target atau partisi firmware menggunakannya; rootfs tar.gz build tidak otomatis
+# berarti perangkat akhir tidak memakai SquashFS.
+
+kmod-fs-xfs
+# [FITUR] Mount XFS; gunakan jika media/partisi XFS akan diakses.
+
+kmod-nls-ucs2-utils kmod-nls-utf8
+# [FITUR/DEPENDENCY] Character set conversion untuk filesystem tertentu
+# (NTFS/FAT dan sejenisnya); umumnya ditarik dependency filesystem.
+
+# [I-5] USB host, storage, serial & USB-IP
+kmod-usb-core
+# [BASE-SYSTEM/HARDWARE] Infrastruktur USB host/device. Pada board dengan USB,
+# umumnya diperlukan oleh driver USB; jangan dipilih manual bila sudah dependency.
+
+kmod-usb2 kmod-usb3
+# [HARDWARE] USB 2.0/3.x host controller layer. Controller aktual tergantung SoC.
+# USB3 tidak dibutuhkan jika board/controller tidak mendukung USB 3.
+
+kmod-usb2-pci kmod-usb-ohci-pci
+# [HARDWARE] Varian controller PCI; hanya jika controller USB PCI yang cocok ada.
+# Banyak STB ARM memakai controller SoC, bukan controller PCI ini.
+
+kmod-usb-dwc2 kmod-usb-dwc3
+# [HARDWARE] Controller DesignWare USB 2.0/3.x. Pilih sesuai implementasi SoC,
+# mode host/OTG, dan Device Tree. Tidak otomatis keduanya.
+
+kmod-usb-ohci kmod-usb-uhci
+# [HARDWARE] Controller OHCI/UHCI legacy. Umumnya tidak relevan untuk SoC ARM
+# modern kecuali hardware benar-benar memakai controller tersebut.
+
+kmod-usb-roles
+# [HARDWARE/CEK-BRANCH] USB role-switch framework untuk port dual-role/OTG
+# yang mendukung host/device role switching.
+
+kmod-usb-storage kmod-usb-storage-extras
+# [FITUR] USB mass-storage (flashdisk/HDD/SSD USB). Pilih jika akan menggunakan
+# storage USB; extras menambah driver protokol/perangkat tambahan.
+
+kmod-usb-wdm
+# [HARDWARE/FITUR] USB Wireless Device Management; dipakai beberapa modem WWAN.
+
+kmod-usb-serial kmod-usb-serial-wwan
+# [HARDWARE/FITUR] Kerangka USB serial dan driver serial WWAN; untuk modem/dongle
+# yang mengekspos port serial. Bukan untuk USB storage biasa.
+
+kmod-usbip kmod-usbip-client kmod-usbip-server
+# [FITUR] Mengekspor/mengakses perangkat USB melalui jaringan; hanya jika memakai USB/IP.
+
+kmod-usbmon
+# [OPSIONAL/DIAGNOSTIK] USB monitoring/sniffing untuk debug; tidak dibutuhkan
+# operasi normal dan dapat menambah permukaan observasi.
+
+# [I-6] USB Ethernet & modem USB-Net
+kmod-usb-net-asix
+# [HARDWARE] Adapter USB Ethernet berbasis ASIX AX8817x yang didukung driver asix.
+
+# Nama asli: kmod-usb-net-asix-ax88179:m
+# [KOREKSI SINTAKS] Suffix ":m" bukan bagian nama paket apk/OpenWrt package.
+# Gunakan nama paket tanpa suffix bila memang tersedia pada branch:
+kmod-usb-net-asix-ax88179
+# [HARDWARE] Adapter USB Gigabit Ethernet ASIX AX88179/AX88179A. Hanya jika
+# dongle yang digunakan memakai chipset ini. Pastikan paket ada di feeds target.
+
+kmod-usb-net-cdc-eem kmod-usb-net-cdc-ether kmod-usb-net-cdc-ncm
+kmod-usb-net-cdc-subset
+# [HARDWARE] Driver USB Ethernet class CDC/EEM/ECM/NCM/subset. Pilih sesuai
+# mode interface yang diekspos perangkat USB/modem, bukan semuanya secara default.
+
+kmod-usb-net-cdc-mbim
+# [HARDWARE] USB modem yang menggunakan MBIM (Mobile Broadband Interface Model).
+
+kmod-usb-net-dm9601-ether
+# [HARDWARE] Adapter USB Ethernet Davicom DM9601.
+
+kmod-usb-net-hso
+# [HARDWARE] Modem Option HSO tertentu.
+
+kmod-usb-net-huawei-cdc-ncm
+# [HARDWARE] Modem Huawei yang menggunakan mode CDC-NCM spesifik.
+
+kmod-usb-net-ipheth
+# [HARDWARE] USB tethering iPhone/iPad (Apple iAP/USB Ethernet).
+
+kmod-usb-net-kalmia
+# [HARDWARE] Modem Samsung Kalmia tertentu.
+
+kmod-usb-net-kaweth
+# [HARDWARE] Adapter USB Ethernet Kawasaki/Kaweth lama.
+
+kmod-usb-net-mcs7830
+# [HARDWARE] Adapter USB Ethernet MosChip MCS7830.
+
+kmod-usb-net-pegasus
+# [HARDWARE] Adapter USB Ethernet Pegasus lama.
+
+kmod-usb-net-pl
+# [HARDWARE/CEK-BRANCH] Driver USB Ethernet Prolific PL; pastikan VID:PID dan
+# nama paket yang tersedia pada branch.
+
+kmod-usb-net-qmi-wwan
+# [HARDWARE] Modem USB yang mengekspos interface QMI WWAN. Biasanya dipasangkan
+# dengan uqmi/qmi-utils dan komponen USB WDM sesuai modem.
+
+kmod-usb-net-rndis
+# [HARDWARE] Perangkat USB Ethernet RNDIS (misalnya beberapa modem/tethering).
+
+kmod-usb-net-rtl8150 kmod-usb-net-rtl8152
+# [HARDWARE] Adapter USB Ethernet Realtek RTL8150 dan RTL8152/RTL8153-family
+# yang didukung. Pastikan chipset tepat; r8152-firmware mungkin relevan untuk
+# kombinasi tertentu tetapi bukan pengganti driver.
+
+kmod-usb-net-sierrawireless
+# [HARDWARE] Modem Sierra Wireless tertentu.
+
+kmod-usb-net-smsc75xx kmod-usb-net-smsc95xx
+# [HARDWARE] Adapter USB Ethernet SMSC LAN75xx/LAN95xx; beberapa board memakai
+# chip SMSC onboard melalui USB internal, jadi periksa Device Tree/USB ID.
+
+kmod-usb-net-sr9700
+# [HARDWARE] Adapter USB Ethernet CoreChips SR9700.
+
+# [I-7] Wired Ethernet / PHY / switch / SoC STB
+kmod-dwmac-imx
+# [HARDWARE] Synopsys DesignWare MAC pada platform i.MX; hanya SoC/board i.MX
+# yang memakai DWMAC yang sesuai.
+
+kmod-dwmac-rockchip
+# [HARDWARE] DWMAC pada platform Rockchip yang didukung. Hanya target Rockchip
+# dengan controller/DT yang cocok; bukan driver Ethernet universal ARM.
+
+kmod-dwmac-sun8i
+# [HARDWARE] DWMAC pada Allwinner sun8i; hanya board/SoC Allwinner yang sesuai.
+
+kmod-mdio-bcm-unimac
+# [HARDWARE] MDIO/Unimac Broadcom; untuk SoC/PHY Broadcom yang didukung.
+
+kmod-mdio-gpio
+# [HARDWARE] MDIO bit-banged melalui GPIO; hanya board dengan MDIO GPIO di DT.
+
+kmod-mdio-thunder
+# [HARDWARE] MDIO untuk Cavium ThunderX; tidak relevan bagi kebanyakan STB ARM.
+
+kmod-phy-aquantia
+# [HARDWARE] PHY Ethernet Aquantia; hanya jika PHY tersebut terpasang.
+
+kmod-phy-ax88796b
+# [HARDWARE] PHY/chip Ethernet AX88796B; cocokkan board dan koneksi bus.
+
+kmod-phy-bcm7xxx kmod-phy-broadcom
+# [HARDWARE] PHY Broadcom keluarga tertentu; bukan untuk semua SoC Broadcom
+# tanpa memeriksa model PHY.
+
+kmod-phy-smsc
+# [HARDWARE] PHY Ethernet SMSC; hanya jika board menggunakan PHY yang didukung.
+
+kmod-renesas-net-avb
+# [HARDWARE] Ethernet AVB Renesas; bukan untuk STB umum kecuali SoC Renesas.
+
+kmod-sfp
+# [HARDWARE] Infrastruktur port SFP; hanya jika board memiliki cage/PHY SFP.
+
+kmod-swconfig
+# [HARDWARE/CEK-BRANCH] Framework switch lama swconfig. OpenWrt modern banyak
+# menggunakan DSA; pilih sesuai driver switch/target, bukan otomatis.
+
+kmod-switch-rtl8366-smi kmod-switch-rtl8367b
+# [HARDWARE] Switch Ethernet Realtek RTL8366/RTL8367 tertentu via SMI.
+# Hanya jika board memiliki chip switch eksternal tersebut dan driver/target cocok.
+
+kmod-thunderx-net
+# [HARDWARE] Network driver Cavium ThunderX; bukan untuk SBC/STB Amlogic/Rockchip
+# biasa kecuali platform ThunderX.
+
+kmod-gpio-button-hotplug
+# [HARDWARE/FITUR] Tombol GPIO yang memicu event hotplug; aktifkan jika board
+# mempunyai tombol GPIO dan ingin event tersebut ditangani.
+
+kmod-gpio-pca953x
+# [HARDWARE] GPIO expander NXP PCA953x; hanya jika chip expander ini ada di board.
+
+kmod-input-core
+# [BASE-SYSTEM/HARDWARE] Input subsystem; diperlukan oleh perangkat input/
+# tombol tertentu dan dependency driver input. Tidak berarti wajib untuk semua.
+
+kmod-mhi-bus
+# [HARDWARE] Qualcomm Modem Host Interface (MHI) bus; untuk modem/SoC Qualcomm
+# yang mengekspos MHI, bukan modem USB biasa secara otomatis.
+
+kmod-mmc
+# [HARDWARE] MMC/SD/eMMC subsystem; umumnya penting untuk board yang boot dari
+# eMMC/SD, tetapi sering merupakan dependency target/kernel dan bukan pilihan
+# driver spesifik tambahan. Jangan dihapus tanpa memahami storage boot.
+
+kmod-rtc-rx8025
+# [HARDWARE] Driver RTC eksternal Epson RX-8025; hanya jika chip RTC itu ada.
+
+kmod-thermal
+# [BASE-SYSTEM/HARDWARE] Thermal framework; sering dibutuhkan untuk sensor/
+# thermal zone SoC dan governor. Pertahankan bila target/kernel menggunakannya.
+
+# [I-8] Wireless kernel drivers - PILIH BERDASARKAN CHIP + BUS
+kmod-ath10k
+# [HARDWARE] Qualcomm/Atheros 802.11ac ath10k family (umumnya PCIe; variasi
+# firmware/board file tergantung chip seperti QCA988x/QCA9377). Cocokkan model.
+
+kmod-ath11k-pci
+# [HARDWARE] Qualcomm ath11k PCIe Wi-Fi 6/6E family; hanya chip PCIe yang
+# didukung ath11k, bukan semua Qualcomm Wi-Fi.
+
+kmod-ath6kl-usb
+# [HARDWARE] Qualcomm Atheros AR600x USB family; hanya dongle/modul yang sesuai.
+
+kmod-ath9k
+# [HARDWARE] Atheros ath9k family (umumnya PCI/PCIe internal). Tidak sama dengan
+# ath9k-htc USB.
+
+kmod-ath9k-htc
+# [HARDWARE] Atheros USB Wi-Fi yang memakai ath9k_htc; perlu firmware htc.
+
+kmod-carl9170
+# [HARDWARE] USB Wi-Fi Atheros AR9170; perlu carl9170-firmware.
+
+kmod-brcmfmac
+# [HARDWARE] Broadcom/Cypress FullMAC; sering SDIO pada STB/SBC, juga varian
+# bus lain tergantung chip. Cocokkan firmware, DT/SDIO ID, dan bus.
+# kmod-brcmutil biasanya dependency/helper untuk brcmfmac dan tercantum baseline
+# OPHUB; verifikasi dependency branch.
+
+kmod-rsi91x-usb
+# [HARDWARE] Silicon Labs/Redpine RS911x USB Wi-Fi; hanya modul RS911x yang cocok.
+
+kmod-mt7601u
+# [HARDWARE] MediaTek/Ralink MT7601U USB Wi-Fi; perlu mt7601u-firmware.
+
+kmod-mt7615e
+# [HARDWARE] MediaTek MT7615 PCIe Wi-Fi; perlu chip MT7615 dan dukungan platform.
+
+kmod-mt7663u
+# [HARDWARE] MediaTek MT7663 USB Wi-Fi; periksa varian firmware AP/STA dan
+# dukungan branch.
+
+kmod-mt76x0e
+# [HARDWARE] MediaTek MT7610/MT76x0 PCIe driver; cocokkan chipset/bus.
+
+kmod-mt76x0u
+# [HARDWARE] MediaTek MT76x0 USB driver; bukan untuk varian PCIe.
+
+kmod-mt76x2
+# [HARDWARE] MediaTek MT76x2 family untuk bus/platform yang didukung (umumnya
+# PCIe). Pastikan nama paket pada branch.
+
+kmod-mt76x2u
+# [HARDWARE] MediaTek MT76x2 USB dongle.
+
+kmod-mt7915e
+# [HARDWARE] MediaTek MT7915 PCIe Wi-Fi 6; membutuhkan PCIe dan opsi driver 11ax.
+# Paket ini memiliki dependency driver core/thermal/hwmon pada branch tertentu.
+
+kmod-mt7916-firmware
+# [HARDWARE/CEK-NAMA] Ini adalah paket firmware MT7916 yang di OpenWrt saat ini
+# memang memakai awalan "kmod-" pada nama package, meski isinya firmware, bukan
+# modul driver .ko. Makefile mt76 menunjukkan dependency ke driver mt7915e.
+# Hanya relevan untuk perangkat MT7916 yang didukung; jangan pasang universal.
+
+kmod-mt7925e
+# [HARDWARE] MediaTek MT7925 PCIe Wi-Fi 7; hanya perangkat MT7925 PCIe dan target
+# yang mendukungnya.
+
+kmod-mt7925u
+# [HARDWARE] MediaTek MT7925 USB Wi-Fi 7; hanya perangkat USB MT7925 yang cocok.
+
+kmod-rt2800-pci
+# [HARDWARE] Ralink/MediaTek RT2x00 PCI/PCIe Wi-Fi; hanya kartu yang didukung.
+
+kmod-rt2800-usb
+# [HARDWARE] Ralink/MediaTek RT2x00 USB Wi-Fi; firmware mungkin diperlukan
+# tergantung chipset (rt2800-usb/rt73).
+
+kmod-rtl8192ce kmod-rtl8192cu kmod-rtl8192de kmod-rtl8192se
+# [HARDWARE] Realtek RTL8192 varian berbeda: CE/DE/SE umumnya PCIe; CU USB.
+# Jangan menyamakan suffix karena menunjukkan chipset/interface berbeda.
+
+kmod-rtl8821ae
+# [HARDWARE] Realtek RTL8821AE PCIe Wi-Fi; hanya kartu yang cocok.
+
+kmod-rtl8xxxu
+# [HARDWARE] Driver USB untuk sejumlah chipset Realtek 802.11n lama; tidak
+# menggantikan seluruh driver Realtek spesifik (mis. rtw88/rtw89).
+
+kmod-rtlwifi-pci kmod-rtlwifi-usb
+# [HARDWARE/CEK-BRANCH] Kerangka/driver Realtek rtlwifi untuk varian PCI dan USB
+# tertentu; pastikan package tersedia dan tidak tumpang tindih dengan driver
+# chipset yang lebih spesifik pada branch target.
+
+kmod-rtw88-8822cs
+# [HARDWARE/CEK-BRANCH] Realtek rtw88 untuk varian 8822CS (umumnya SDIO).
+# Cocokkan chip, bus SDIO, firmware, dan status dukungan pada branch.
+# Catatan: daftar sumber asli berakhir di sini; tidak ada item tambahan yang
+# diasumsikan setelah kmod-rtw88-8822cs.
+
+# ------------------------------------------------------------------------------
+# [J] ADDITIONAL
+# ------------------------------------------------------------------------------
+kmod-zram
+# [SYSTEM/MEMORI] Modul kernel untuk membuat blok memori terkompresi di RAM; umumnya dipakai bersama paket zram-swap pada perangkat ber-RAM kecil.
+
+kmod-zram zram-swap
+# [SYSTEM/MEMORI] Modul kernel ZRAM beserta skrip inisialisasi otomatis (/etc/init.d/zram) untuk mengaktifkan swap terkompresi di RAM.
+
 luci-app-oaf
-# AmneziaWG (butuh `feed amnezia ...` di sources.txt):
-# kmod-amneziawg SENGAJA tidak dipilih. Semua kmod di rootfs dikompilasi untuk kernel OpenWrt STOK, yang
-# DIBUANG oleh remake (isi /lib/modules diganti modul kernel OPHUB), dan amneziawg-tools hanya bergantung
-# pada libc. Compile kmod-amneziawg versi feed gagal (-Werror=missing-prototypes di send.c) dan pernah
-# menggagalkan seluruh rootfs setelah +-2,5 jam. Modul amneziawg yang dipakai di image dibangun dari
-# config/kernel/modules.txt [2] terhadap kernel OPHUB.
-amneziawg-tools luci-proto-amneziawg
-# Wi-Fi (RTL8189FS dan driver Wi-Fi lain yang memakai cfg80211):
-wpad-basic-mbedtls iw kmod-cfg80211 wireless-regdb
-# Wi-Fi USB yang muncul sebagai flashdisk dulu (mode switch):
-# usb-modeswitch
+# [NETWORK/APP-FILTER] Antarmuka web LuCI untuk OpenAppFilter (OAF), plugin pembatasan akses aplikasi berbasis DPI (memerlukan kmod-oaf & appfilter dari feed eksternal).
 
-# --- [G] Paket tambahan pribadi -----------------------------------------------
+amneziawg-tools luci-proto-amneziawg
+# [NETWORK/VPN] Utilitas CLI (awg) dan dukungan konfigurasi LuCI untuk protokol VPN AmneziaWG (memerlukan kmod-amneziawg yang sesuai versi kernel dari feed pihak ketiga).
+
+luci-theme-vantage
+# [LUCI/TEMA] Tema antarmuka pengguna (UI) modern bergaya gelap/terang untuk dashboard LuCI OpenWrt dari repositori komunitas.
+
+luci-app-vantage luci-app-vantage-traffic luci-app-vantage-aps
+# [LUCI/MONITORING] Dashboard pemantauan router Vantage beserta add-on statistik lalu lintas klien (traffic) dan status perangkat AP tambahan (aps) dari feed pihak ketiga.
+
 openssh-sftp-server
-luci-app-nlbwmon luci-app-sqm luci-app-banip
--luci-i18n-base-zh-cn -luci-i18n-ddns-zh-cn -luci-i18n-dockerman-zh-cn -luci-i18n-firewall-zh-cn -luci-i18n-frpc-zh-cn -luci-i18n-frps-zh-cn -luci-i18n-package-manager-zh-cn -luci-i18n-ttyd-zh-cn -luci-i18n-upnp-zh-cn -luci-i18n-wol-zh-cn
+# [SYSTEM/FILE-TRANSFER] Server SFTP mandiri dari OpenSSH untuk transfer file aman via WinSCP/FileZilla tanpa mengganti server SSH bawaan (Dropbear).
+
+luci-app-nlbwmon
+# [NETWORK/BANDWIDTH] Antarmuka LuCI resmi untuk memantau penggunaan bandwidth jaringan per klien/IP secara historis maupun real-time (otomatis menarik paket nlbwmon).
+
+luci-app-sqm
+# [NETWORK/QOS] Antarmuka LuCI resmi untuk Smart Queue Management (SQM) guna mengatasi bufferbloat dan menjaga latensi tetap rendah (otomatis menarik sqm-scripts).
+
+luci-app-banip
+# [NETWORK/SECURITY] Antarmuka LuCI resmi untuk banIP guna memblokir akses IP masuk/keluar otomatis berdasarkan daftar blokir/blocklist (otomatis menarik paket banip).
+
+mtr-nojson
+# [NETWORK/DEBUG] Gabungan ping dan traceroute real-time untuk mendeteksi packet loss per hop (varian hemat ruang tanpa dukungan JSON).
+
+bind-dig
+# [NETWORK/DEBUG] Utilitas dig untuk mengecek resolusi DNS, record domain, dan waktu respons DNS server secara rinci.
+
+tcpdump
+# [NETWORK/DEBUG] Alat packet sniffer CLI untuk menangkap dan menganalisis lalu lintas paket jaringan pada interface router.

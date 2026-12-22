@@ -115,7 +115,7 @@ else
             [[ -n "${ver}" ]] || continue
             python3 "${SCRIPT_DIR}/kernel_config.py" verify --config "${tree}.config" --series "${ver}" \
                 --file "${WORKSPACE}/config/kernel/config.fragment" \
-                --spec "${KERNEL_CONFIG_EXTRA:-}" || true
+                --spec="${KERNEL_CONFIG_EXTRA:-}" || true
         done
     fi
 

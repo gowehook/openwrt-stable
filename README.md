@@ -1,6 +1,6 @@
 # OpenWrt Stable × OPHUB Builder
 
-Bangun **image OpenWrt versi stable resmi 25.12+ berbasis `apk`** (`latest-stable`, `v25.12.6`, `openwrt-25.12`) — **Builder v1.1.0** untuk STB/board Amlogic · Rockchip · Allwinner dengan rantai build **OPHUB**, **tanpa memodifikasi fork OPHUB**. Repo ini hanya berisi workflow, skrip, dan file konfigurasi; semua kode OPHUB dipanggil langsung:
+Bangun **image OpenWrt versi stable resmi 25.12+ berbasis `apk`** (`latest-stable`, `v25.12.6`, `openwrt-25.12`) — **Builder v2.0.0** untuk STB/board Amlogic · Rockchip · Allwinner dengan rantai build **OPHUB**, **tanpa memodifikasi fork OPHUB**. Repo ini hanya berisi workflow, skrip, dan file konfigurasi; semua kode OPHUB dipanggil langsung:
 
 | Komponen OPHUB | Dipakai sebagai |
 |---|---|
@@ -28,18 +28,27 @@ cache rootfs di `rootfs_cache`.
   **`release`** (kernel dari Release repo ini), **`ophub`** (kernel resmi OPHUB). Rootfs identik dipakai ulang otomatis.
 - **Compile kernel (custom)**: hanya compile kernel OPHUB dengan signature, modul eksternal, penghapusan modul,
   dan perubahan config kernel.
+- **Delete older Releases and workflow runs**: pembersihan berkala Release/Tag dan riwayat run lama
+  (`ophub/delete-releases-workflows`); Release `rootfs_cache` dan `kernel_` dilindungi. Tiap Minggu atau manual.
 - **CI (tes dan pemeriksaan statis)**: ±1 menit, berjalan otomatis saat skrip/tes berubah (lihat *Pengujian lokal*).
 
 Setiap input diberi tag kategori `[DASAR] [ROOTFS] [KERNEL] [KUSTOM-KERNEL] [IMAGE] [LANJUT]`; arti, kapan
 berlaku, dan aturan bentrok ada di **`docs/INPUTS.md`**.
 
+**Satu signature** (`signature`, tanpa awalan `-`) menamai kernel (`uname -r` = `6.12.x-<signature>`) sekaligus banner
+image. **Config profile** (`config_profile`): satu URL repo Git (`https://github.com/USER/REPO[@branch_or_tag][:subdir]`)
+berisi kustomisasi yang meniru folder `config/`, tanpa menyentuh file default di repo ini (`docs/CONFIG-PROFILE.md`).
+Judul tiap run memuat versi, board, kernel, dan signature; deskripsi lengkap (isi `extra_*`, profil, sidik jari rootfs)
+ada di *Job summary* dan anotasi halaman run.
+
 ## Dokumentasi
 
 | Berkas | Isi |
 |---|---|
-| `docs/INPUTS.md` | referensi semua input, aturan bentrok, resep run umum |
+| `docs/INPUTS.md` | referensi semua input, aturan bentrok, resep run umum, judul & deskripsi run |
+| `docs/CONFIG-PROFILE.md` | `config_profile`: format URL, struktur repo profil, `MODE=append`/`replace`, snapshot artifact, keamanan |
 | `docs/EXTERNAL-MODULES.md` | modul kernel eksternal, cara modul dibangun, patch + syarat versi, `module_failure`, pemecahan masalah, katalog contoh (OAF, AmneziaWG, RTL8189FS, r8125, Wi-Fi USB Realtek) |
-| `docs/HOW-IT-WORKS.md` | alur job, Release yang dibuat, pakai ulang rootfs, ketahanan terhadap kegagalan, mode cek saja, pencatatan commit OPHUB |
+| `docs/HOW-IT-WORKS.md` | alur job, config profile, Release yang dibuat, pakai ulang rootfs, pembersihan berkala, ketahanan terhadap kegagalan, mode cek saja, pencatatan commit OPHUB |
 | `docs/boards.txt` | daftar board dan tag kernelnya (dibuat otomatis) |
 
 ## Kustomisasi permanen (`config/`)
@@ -52,6 +61,8 @@ config/
 └─ kernel/        modules.txt · modules-remove.txt · config.fragment
                   patches/ (patch SOURCE KERNEL) · external/ (source modul lokal)
 ```
+
+Kustomisasi yang sama bisa datang dari repo lain lewat input `config_profile` (lihat `docs/CONFIG-PROFILE.md`).
 
 Tentang file config OpenWrt: config snapshot OPHUB tidak dipakai. `scripts/openwrt_config.py` menyusun `.config`
 minimal (target armsr/armv8, rootfs tar.gz, paket pilihan) lalu `make defconfig` melengkapi dependensinya untuk
@@ -113,19 +124,19 @@ dengan pesan jelas bila OPHUB berubah tak terduga.
 
 ## Versioning (SemVer)
 
-Versi builder dicatat pada file `VERSION` (1.1.0) dan riwayat perubahannya pada `CHANGELOG.md`:
+Versi builder dicatat pada file `VERSION` (2.0.0) dan riwayat perubahannya pada `CHANGELOG.md`:
 
-- Naik PATCH (`1.1.x`) untuk perbaikan bug / penyesuaian skrip kecil.
-- Naik MINOR (`1.x.0`) untuk penambahan fitur baru atau perubahan workflow yang kompatibel.
-- Naik MAJOR (`x.0.0`) untuk perubahan arsitektur / breaking change.
+- Naik PATCH (`2.0.x`) untuk perbaikan bug / penyesuaian skrip kecil.
+- Naik MINOR (`2.x.0`) untuk penambahan fitur baru atau perubahan workflow yang kompatibel.
+- Naik MAJOR (`x.0.0`) untuk perubahan arsitektur / breaking change (termasuk input workflow yang dihapus/diganti).
 
 ## Struktur repo
 
 ```text
-.github/workflows/   build-openwrt-image.yml · compile-kernel.yml · ci.yml
-.github/actions/     prepare-runner · kernel-build
-scripts/             skrip bantu (validasi input, board, rootfs cache, build, kernel, modul, diagnosis, repack ...)
-tests/               tes unit (kbuild mini, diagnosis log, audit kmod)
+.github/workflows/   build-openwrt-image.yml · compile-kernel.yml · delete-older-releases-workflows.yml · ci.yml
+.github/actions/     prepare-runner · kernel-build · apply-profile
+scripts/             skrip bantu (validasi input, config profile, board, rootfs cache, build, kernel, modul, diagnosis, repack, ringkasan run ...)
+tests/               tes unit (kbuild mini, diagnosis log, audit kmod, config profile, struktur workflow)
 config/              kustomisasi Anda
 docs/                dokumentasi (+ boards.txt otomatis)
 tools/sync_ophub.py  generator / sinkronisasi (sumber kebenaran file generated)
