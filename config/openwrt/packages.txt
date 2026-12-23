@@ -102,13 +102,13 @@ libopenssl-conf libopenssl-devcrypto libopenssl-legacy openssl-util
 luci-app-firewall luci-app-package-manager
 # [BASE-SYSTEM] Pengelolaan firewall dan paket dari LuCI.
 
-luci-app-ddns
+# luci-app-ddns
 # [FITUR] Dynamic DNS; aktifkan jika host perlu nama DNS yang diperbarui otomatis.
 
 luci-app-ttyd
 # [FITUR] Terminal web; pertimbangkan implikasi keamanan, batasi akses.
 
-luci-app-upnp
+# luci-app-upnp
 # [FITUR] UPnP/NAT-PMP untuk membuka port otomatis; aktifkan hanya jika dibutuhkan.
 # UPnP dapat memperbesar permukaan serangan bila diekspos ke jaringan tidak tepercaya.
 
@@ -152,10 +152,10 @@ luci-proto-relay
 # ---------------------------------------------------------------------------
 # [D] NETWORK, VPN, PROXY & FIREWALL
 # ---------------------------------------------------------------------------
-ddns-scripts ddns-scripts-services
+# ddns-scripts ddns-scripts-services
 # [FITUR] Skrip DDNS dan provider tambahan; diperlukan jika DDNS digunakan.
 
-miniupnpd-nftables
+# miniupnpd-nftables
 # [FITUR] Daemon UPnP/NAT-PMP untuk firewall nftables; gunakan hanya jika UPnP
 # memang diaktifkan. Harus konsisten dengan luci-app-upnp dan firewall backend.
 
@@ -827,3 +827,7 @@ bind-dig
 
 tcpdump
 # [NETWORK/DEBUG] Alat packet sniffer CLI untuk menangkap dan menganalisis lalu lintas paket jaringan pada interface router.
+
+speedtest-go
+luci-app-adblock
+tailscale
