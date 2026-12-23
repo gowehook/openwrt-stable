@@ -830,4 +830,3 @@ tcpdump
 
 speedtest-go
 luci-app-adblock
-tailscale
