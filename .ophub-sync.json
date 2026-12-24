@@ -2,15 +2,15 @@
   "builder_version": "2.0.0",
   "fingerprints": {
     "armbian/action.yml": "cd5cbb010c46a73d33fc5e7bb42cb5fd8350860b1c6c7c37877ce4900b75699c",
-    "armbian/armbian_compile_kernel.sh": "f7bb7e6f7c27ab1d864e72d0ab279377354f66bf48244c6cbdbc95e825f0d5b0",
+    "armbian/armbian_compile_kernel.sh": "a0b3a9eabfc860a69d718917eb96ca4988db032a2930105ab5e3ca4efdddf2d3",
     "armbian/kernel-opts": "018d72552f820d1c929a1822177d3732fe2e465569fbfb5ca5f30781df6caed6",
     "armbian/recompile": "6b996228de43b9ed8f425ca782452ee95e25a608c2dea6c5cc8be0c4ff0010fa",
     "openwrt/action.yml": "fd05b434dde9dae53fb433ec56dd4610f8543c6af09c199601a39270ae8e3efd",
     "openwrt/build-openwrt-system-image.yml": "c1f77672fa1325af7ebba4bc485dcd95af079a956e745ece4b47e21a2936505d",
     "openwrt/compile-kernel.yml": "0a0f83f2a0780876a74cef90bd6ea3ba9521ae6e25e5142e78f5479787968d65",
     "openwrt/diy-part2.sh": "7b7d326734a42504a27772e00e78bb17dd88eedde6f2f736e6da74f3ec3cd8f9",
-    "openwrt/model_database.conf": "15f601219512d0ea7dabf8ebfe7fd6428216ff75452a1774b4c03c2c7e58e538",
-    "openwrt/remake": "3836bcb6044e158f619e5f77909c8a7f3fd11a622a85ef2d070a60442e38fb8d",
+    "openwrt/model_database.conf": "535dd4c107c6b6b07b2b46e1eeb7f45b64bd36fe880d6303e5f7885428773aca",
+    "openwrt/remake": "d6444f1d290f87b7a482a7499cb2bc21f30bb844a8803ec743ea2b3f5cc7d317",
     "upload/action.yml": "bd28a6f25f1a586e53bb72418898ed99d77a3e2ac32f97111f176cdb26ac8763"
   },
   "generator_version": 2,
