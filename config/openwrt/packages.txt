@@ -789,9 +789,6 @@ kmod-rtw88-8822cs
 # ------------------------------------------------------------------------------
 # [J] ADDITIONAL
 # ------------------------------------------------------------------------------
-kmod-zram
-# [SYSTEM/MEMORI] Modul kernel untuk membuat blok memori terkompresi di RAM; umumnya dipakai bersama paket zram-swap pada perangkat ber-RAM kecil.
-
 kmod-zram zram-swap
 # [SYSTEM/MEMORI] Modul kernel ZRAM beserta skrip inisialisasi otomatis (/etc/init.d/zram) untuk mengaktifkan swap terkompresi di RAM.
 
@@ -829,4 +826,4 @@ tcpdump
 # [NETWORK/DEBUG] Alat packet sniffer CLI untuk menangkap dan menganalisis lalu lintas paket jaringan pada interface router.
 
 speedtest-go
-luci-app-adblock
+luci-app-adblock-fast
