@@ -3,7 +3,7 @@
 # BUILD=no boards are only built when named explicitly.
 # KERNEL_TAGS: boards with the 'stable' tag accept custom/self-built kernels;
 #              vendor tags (rk3588, rk35xx, s905x4, ...) need kernel_mode=ophub.
-# 259 unique boards
+# 260 unique boards
 BOARD                     PLATFORM   SOC       BUILD KERNEL_TAGS         MODEL
 a311d                     amlogic    a311d     yes   stable/all          Khadas-VIM3
 a311d-oes                 amlogic    a311d     yes   stable/all          [IDL],WXY-OES
@@ -73,6 +73,7 @@ lckfb-tspi                rockchip   rk3566    yes   stable/6.18.y       LCKFB-T
 lckfb-tspi-3m             rockchip   rk3576    yes   stable/6.18.y       LCKFB-Taishan-Pi-3M
 lckfb-tspi-4m             rockchip   rk3588    yes   stable/6.18.y       LCKFB-Taishan-Pi-4M
 leez                      rockchip   rk3399    yes   stable/6.18.y       Leez-P710
+linkfog-ala2              rockchip   rk3568    yes   stable/6.18.y       Linkfog-ALA2
 lubancat-1                rockchip   rk3566    yes   stable/6.18.y       LubanCat-1
 lubancat-2                rockchip   rk3568    yes   stable/6.18.y       LubanCat-2
 lubancat-3                rockchip   rk3576    yes   stable/6.18.y       LubanCat-3
@@ -249,7 +250,7 @@ wxy-oect                  rockchip   rk3566    yes   rk35xx/all          [IDL],W
 wxy-oect-mod              rockchip   rk3566    no    rk35xx/all          [IDL],WXY-OEC-turbo-4g(Replaced-Chip-eMMC)
 x88pro13                  rockchip   rk3528    yes   rk35xx/all          P51(X88-Pro-13)
 x88pro20                  rockchip   rk3566    yes   rk35xx/all          X88Pro20
-x96-max-plus-ultra        amlogic    s905x4    yes   s905x4/6.18.y       X96-Max-Plus-Ultra
+x96-max-plus-ultra        amlogic    s905x4    yes   s905x4/7.3.y        X96-Max-Plus-Ultra
 x98h                      allwinner  h618      yes   stable/6.18.y       X98H
 x98h-100mb                allwinner  h618      yes   stable/6.18.y       X98H-100mb
 xiaobao                   rockchip   rk3399    yes   stable/6.18.y       xiaobao
