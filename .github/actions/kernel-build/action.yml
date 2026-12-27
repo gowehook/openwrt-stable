@@ -40,7 +40,7 @@ inputs:
     default: "stable"
   compress_format:
     description: "initrd compression format (gzip / lzma / xz / zstd / lz4); empty = OPHUB default"
-    default: ""
+    default: "xz"
   kernel_config_extra:
     description: "Extra kernel config fragment (see config/kernel/config.fragment)"
     default: ""
