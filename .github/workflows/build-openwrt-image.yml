@@ -41,6 +41,7 @@ on:
           - "v25.12.7"
           - "v25.12.6"
           - "v25.12.5"
+          - "v25.12.4"
           - "openwrt-25.12"
           - "custom"
       openwrt_custom_ref:

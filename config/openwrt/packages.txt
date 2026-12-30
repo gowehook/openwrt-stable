@@ -826,4 +826,4 @@ tcpdump
 # [NETWORK/DEBUG] Alat packet sniffer CLI untuk menangkap dan menganalisis lalu lintas paket jaringan pada interface router.
 
 speedtest-go
-luci-app-adblock-fast
+luci-app-adblock-fast coreutils-sort

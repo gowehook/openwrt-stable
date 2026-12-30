@@ -1,17 +1,17 @@
 {
   "builder_version": "2.0.0",
   "fingerprints": {
-    "armbian/action.yml": "3aa975c5789b03cdd92fa5b14d2baa72feb8b3e01732e01e5259e880f96aa662",
+    "armbian/action.yml": "cb62cf0819dc4d6958618cb927deba2e7ca938f0532e1cd32d2e57068efdc269",
     "armbian/armbian_compile_kernel.sh": "3595fb9cfea6012060bbf16611cbace36c3f9f5a0d27641bad85287dbc308d82",
     "armbian/kernel-opts": "018d72552f820d1c929a1822177d3732fe2e465569fbfb5ca5f30781df6caed6",
     "armbian/recompile": "6b996228de43b9ed8f425ca782452ee95e25a608c2dea6c5cc8be0c4ff0010fa",
-    "openwrt/action.yml": "fd05b434dde9dae53fb433ec56dd4610f8543c6af09c199601a39270ae8e3efd",
-    "openwrt/build-openwrt-system-image.yml": "0f211dac571c1bd2d14658206f94345b08e2d39edfbba7fa85c200adf6587765",
+    "openwrt/action.yml": "34809fadbd5ed2942e7eb11f24f59d54e6c2174a7a9e34f28b4bd673d6bbe5a9",
+    "openwrt/build-openwrt-system-image.yml": "085d66e6c331a6be394a54820910659f315311407a791e3bb65587b62e1d0e37",
     "openwrt/compile-kernel.yml": "0a0f83f2a0780876a74cef90bd6ea3ba9521ae6e25e5142e78f5479787968d65",
     "openwrt/diy-part2.sh": "7b7d326734a42504a27772e00e78bb17dd88eedde6f2f736e6da74f3ec3cd8f9",
-    "openwrt/model_database.conf": "076490b8f975cf6318fdbb4f57b36afc9face4063e5aa58dbcba4044b805ce9d",
+    "openwrt/model_database.conf": "8001c0106ec83c3670ec8b95649c15a1e74980328b2ddcb63917e2c55f467cbb",
     "openwrt/remake": "1bdc491e11147e8f1e2a5eca054b2484f044f021c855abe41acf5b64926a0b7f",
-    "upload/action.yml": "bd28a6f25f1a586e53bb72418898ed99d77a3e2ac32f97111f176cdb26ac8763"
+    "upload/action.yml": "f2a501852b982e956a7a1c9480dd7984f69538be4e1b9ed144b798f03111288b"
   },
   "generator_version": 2,
   "openwrt_releases": [
@@ -27,7 +27,7 @@
     "action_openwrt": "ophub/amlogic-s9xxx-openwrt@main",
     "action_upload": "ophub/upload-to-releases@main",
     "action_upload_artifact": "actions/upload-artifact@v7",
-    "board_count": 260,
+    "board_count": 261,
     "container": "armbian-ophub",
     "container_path": "/opt/kernel/compile-kernel",
     "default_tags": "stable",

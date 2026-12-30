@@ -3,7 +3,7 @@
 # BUILD=no boards are only built when named explicitly.
 # KERNEL_TAGS: boards with the 'stable' tag accept custom/self-built kernels;
 #              vendor tags (rk3588, rk35xx, s905x4, ...) need kernel_mode=ophub.
-# 260 unique boards
+# 261 unique boards
 BOARD                     PLATFORM   SOC       BUILD KERNEL_TAGS         MODEL
 a311d                     amlogic    a311d     yes   stable/all          Khadas-VIM3
 a311d-oes                 amlogic    a311d     yes   stable/all          [IDL],WXY-OES
@@ -198,6 +198,7 @@ s905x3-x96air             amlogic    s905x3    no    stable/all          X96-Air
 s905x3-x96air-gb          amlogic    s905x3    no    stable/all          X96-Air-1Gb
 s905x3-x96max             amlogic    s905x3    no    stable/all          X96-Max+_1GB
 s905x3-x96max-oc          amlogic    s905x3    no    stable/all          X96-Max+(OverClock)
+s905x3-x96max-plus2-ai    amlogic    s905x3    yes   stable/6.18.y       X96-Max-Plus2-AI
 s905x3-yzd-s18            amlogic    s905x3    yes   stable/6.18.y       YZD-S18
 s912                      amlogic    s912      yes   stable/all          Octopus-Planet,OneCloudPro-V1.1,Tanix-TX9S
 s912-h96pro-plus          amlogic    s912      no    stable/all          H96-Pro-Plus,TX92,Z6-Plus
